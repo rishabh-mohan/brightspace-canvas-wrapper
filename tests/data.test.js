@@ -443,5 +443,412 @@ const assert = require('assert');
   assert.strictEqual(redraws, 1, 'one redraw once the real answer arrived');
   assert.strictEqual((await ctx2.BSX.data.me()).name, 'A');
   assert.ok(written && written[savedKey].entries['/d2l/api/lp/1.64/users/whoami'].json.includes('"A"'), 'real answer saved for next time');
+  assert.strictEqual(written[savedKey].userId, '42', 'userId persisted alongside entries');
+
+  // ---- withWhatIf: Points, Weighted (equal & by-points), drop rules, custom categories ----
+  // 1) Points: adding custom item to existing group & creating custom category without mutating g.
+  const ptsBase = {
+    system: 'Points',
+    groups: [
+      { id: 50, name: 'Homework', weight: null, drop_lowest: 0, drop_highest: 0, value: null, items: [
+        { id: 100, name: 'HW1', type: 'Numeric', points_possible: 10, value: { score: 8, points_possible: 10 } },
+        { id: 101, name: 'HW2', type: 'Numeric', points_possible: 10, value: { score: 6, points_possible: 10 } },
+      ] },
+    ],
+  };
+  const ptsWi = data.withWhatIf(ptsBase, {
+    groups: [{ id: 'wi-cat-1', name: 'Project', weight: null, drop_lowest: 0, drop_highest: 0 }],
+    items: [
+      { id: 'wi-hw', groupId: 50, name: 'HW3', points_possible: 10 },
+      { id: 'wi-proj', groupId: 'wi-cat-1', name: 'Demo', points_possible: 50 },
+      { id: 'wi-uncat', groupId: 0, name: 'Survey', points_possible: 5 },
+    ],
+  });
+  assert.strictEqual(ptsBase.groups.length, 1, 'withWhatIf does not mutate original groups');
+  assert.strictEqual(ptsBase.groups[0].items.length, 2, 'withWhatIf does not mutate original items');
+  assert.strictEqual(ptsWi.groups[0].has_custom, true);
+  assert.deepEqual({ ...data.estimate(ptsWi, new Map([['wi-hw', 10], ['wi-proj', 45], ['wi-uncat', 5]])) }, { score: 74, points_possible: 85 });
+
+  // 2) Weighted equal-distribution category: custom item shares peer_wp equally and bypasses Brightspace subtotal.
+  const wEqBase = {
+    system: 'Weighted',
+    groups: [
+      { id: 1, name: 'Quizzes', weight: 30, drop_lowest: 0, drop_highest: 0, distribution: 2,
+        value: { score: 18, points_possible: 20, weighted_score: 27, weighted_possible: 30 },
+        items: [
+          { id: 11, name: 'Q1', type: 'Numeric', points_possible: 10, group_weight: 30, distribution: 2, value: { score: 8, points_possible: 10, weighted_score: 12, weighted_possible: 15 } },
+          { id: 12, name: 'Q2', type: 'Numeric', points_possible: 10, group_weight: 30, distribution: 2, value: { score: 10, points_possible: 10, weighted_score: 15, weighted_possible: 15 } },
+        ] },
+    ],
+  };
+  const wEqWi = data.withWhatIf(wEqBase, { items: [{ id: 'wi-q3', groupId: 1, name: 'Q3', points_possible: 20 }] });
+  const wEqEst = data.estimate(wEqWi, new Map([['wi-q3', 10]])); // 80%, 100%, 50% equal -> 23 / 30
+  assert.ok(Math.abs(wEqEst.score - 23) < 1e-9 && Math.abs(wEqEst.points_possible - 30) < 1e-9, `weighted equal custom: ${wEqEst.score}/${wEqEst.points_possible}`);
+
+  // 3) Weighted by-points category + custom Weighted category + manual weight 0 check.
+  const wPtsBase = {
+    system: 'Weighted',
+    groups: [
+      { id: 2, name: 'Homework', weight: 40, drop_lowest: 0, drop_highest: 0, distribution: 1,
+        items: [
+          { id: 21, name: 'HW1', type: 'Numeric', points_possible: 10, group_weight: 40, distribution: 1, value: { score: 10, points_possible: 10, weighted_score: 40, weighted_possible: 40 } },
+        ] },
+    ],
+  };
+  const wPtsWi = data.withWhatIf(wPtsBase, {
+    groups: [
+      { id: 'wi-exams', name: 'Exams', weight: 60, distribution: 1 },
+      { id: 'wi-man', name: 'Manual', weight: 10, distribution: 0 },
+    ],
+    items: [
+      { id: 'wi-hw2', groupId: 2, name: 'HW2', points_possible: 30 },
+      { id: 'wi-ex1', groupId: 'wi-exams', name: 'Final', points_possible: 100 },
+      { id: 'wi-zero', groupId: 'wi-man', name: 'ZeroWt', points_possible: 10, weight: 0 },
+    ],
+  });
+  const zeroItem = wPtsWi.groups.find((x) => x.id === 'wi-man').items[0];
+  assert.strictEqual(data.estimable(wPtsWi, zeroItem), false, 'explicit manual weight 0 is not estimable');
+  // HW: (10 + 15) / (10 + 30) * 40 = 25; Exams: (80 / 100) * 60 = 48 -> 73 / 100.
+  const wPtsEst = data.estimate(wPtsWi, new Map([['wi-hw2', 15], ['wi-ex1', 80]]));
+  assert.ok(Math.abs(wPtsEst.score - 73) < 1e-9 && Math.abs(wPtsEst.points_possible - 100) < 1e-9, `weighted by-points + custom cat: ${wPtsEst.score}/${wPtsEst.points_possible}`);
+
+  // 4) withWhatIf in a drop-rule category: custom item participates in drop-lowest.
+  const wDropWi = data.withWhatIf({
+    system: 'Weighted',
+    groups: [{ id: 3, name: 'Labs', weight: 30, drop_lowest: 1, distribution: 2, items: [
+      { id: 31, name: 'L1', type: 'Numeric', points_possible: 10, group_weight: 30, distribution: 2, value: { score: 2, points_possible: 10, weighted_possible: 10 } },
+      { id: 32, name: 'L2', type: 'Numeric', points_possible: 10, group_weight: 30, distribution: 2, value: { score: 9, points_possible: 10, weighted_possible: 10 } },
+      { id: 33, name: 'L3', type: 'Numeric', points_possible: 10, group_weight: 30, distribution: 2, value: { score: 8, points_possible: 10, weighted_possible: 10 } },
+    ] }],
+  }, { items: [{ id: 'wi-l4', groupId: 3, name: 'L4', points_possible: 10 }] });
+  assert.deepStrictEqual(Array.from(data.dropped(wDropWi, new Map([['wi-l4', 0]]))), ['wi-l4'], 'low custom item is dropped by rule');
+  const wDropEst = data.estimate(wDropWi, new Map([['wi-l4', 10]])); // drops L1(2), keeps 9,8,10 -> 90% of 30 = 27
+  assert.ok(Math.abs(wDropEst.score - 27) < 1e-9 && Math.abs(wDropEst.points_possible - 30) < 1e-9, `custom drop-rule estimate: ${wDropEst.score}/${wDropEst.points_possible}`);
+
+  // 5) Bonus items in Weighted without distortion (partial grading + drop scaling) and bonus-only group not erased.
+  const wBonus = {
+    system: 'Weighted',
+    groups: [
+      { id: 1, name: 'Homework', weight: 40, drop_lowest: 0, items: [
+        { id: 1, type: 'Numeric', points_possible: 10, group_weight: 40, distribution: 1, value: { score: 8, points_possible: 10, weighted_score: 16, weighted_possible: 20 } },
+        { id: 2, type: 'Numeric', points_possible: 10, group_weight: 40, distribution: 1, value: null },
+        { id: 3, type: 'Numeric', points_possible: 2, group_weight: 40, distribution: 1, bonus: true, value: { score: 2, points_possible: 2, weighted_score: 4, weighted_possible: 4 } },
+      ] },
+      { id: 2, name: 'Extra Credit', weight: 0, items: [
+        { id: 4, type: 'Numeric', points_possible: 5, bonus: true, value: { score: 3, points_possible: 5, weighted_score: 3, weighted_possible: 5 } },
+      ] },
+    ],
+  };
+  // HW regular: 8/10 -> 32/40 (norm=2 applied ONLY to regular), +4 unscaled bonus; Extra Credit: +3 unscaled -> 39 / 40.
+  const wbEst = data.estimate(wBonus);
+  assert.ok(Math.abs(wbEst.score - 39) < 1e-9 && Math.abs(wbEst.points_possible - 40) < 1e-9, `weighted bonus unscaled: ${wbEst.score}/${wbEst.points_possible}`);
+
+  // 6) count_excluded toggle bypasses Brightspace category subtotal.
+  const exclSub = {
+    system: 'Weighted',
+    count_excluded: false,
+    groups: [
+      { id: 1, name: 'Exams', weight: 50, value: { score: 80, points_possible: 100, weighted_score: 40, weighted_possible: 50 }, items: [
+        { id: 1, type: 'Numeric', points_possible: 100, group_weight: 50, value: { score: 80, points_possible: 100, weighted_score: 40, weighted_possible: 50 } },
+        { id: 2, type: 'Numeric', points_possible: 100, group_weight: 50, excluded: true, value: { score: 100, points_possible: 100, weighted_score: 50, weighted_possible: 50 } },
+      ] },
+    ],
+  };
+  assert.deepEqual({ ...data.estimate(exclSub) }, { score: 40, points_possible: 50 });
+  exclSub.count_excluded = true;
+  assert.deepEqual({ ...data.estimate(exclSub) }, { score: 45, points_possible: 50 }, 'count_excluded bypasses Brightspace subtotal');
+
+  // 7) allItems: false drops lowest graded (not ungraded future item), and drop_highest does not wipe sole graded item.
+  const futureDrop = {
+    system: 'Points',
+    groups: [{ drop_lowest: 1, items: [
+      { id: 1, type: 'Numeric', points_possible: 10, value: { score: 2, points_possible: 10 } },
+      { id: 2, type: 'Numeric', points_possible: 10, value: { score: 9, points_possible: 10 } },
+      { id: 3, type: 'Numeric', points_possible: 10, value: { score: 8, points_possible: 10 } },
+      { id: 4, type: 'Numeric', points_possible: 10, value: null },
+    ] }],
+  };
+  assert.deepStrictEqual(Array.from(data.dropped(futureDrop, new Map(), { allItems: false })), [1], 'allItems:false drops lowest graded, not ungraded future item');
+  assert.deepEqual({ ...data.estimate(futureDrop, new Map(), { allItems: false }) }, { score: 17, points_possible: 20 });
+  assert.deepStrictEqual(Array.from(data.dropped(futureDrop, new Map(), { allItems: true })), [4], 'allItems:true drops the ungraded 0');
+
+  const highDrop = {
+    system: 'Points',
+    groups: [{ drop_highest: 1, items: [
+      { id: 1, type: 'Numeric', points_possible: 10, value: { score: 8, points_possible: 10 } },
+      { id: 2, type: 'Numeric', points_possible: 10, value: null },
+    ] }],
+  };
+  assert.deepStrictEqual(Array.from(data.dropped(highDrop, new Map(), { allItems: false })), [], 'drop_highest does not wipe out sole graded item');
+  assert.deepEqual({ ...data.estimate(highDrop, new Map(), { allItems: false }) }, { score: 8, points_possible: 10 });
+
+  // drop_highest with Brightspace marked_dropped: editing the marked highest drops the next highest.
+  const markedHigh = {
+    system: 'Points',
+    groups: [{ drop_highest: 1, items: [
+      { id: 1, type: 'Numeric', points_possible: 10, value: { score: 2, points_possible: 10 } },
+      { id: 2, type: 'Numeric', points_possible: 10, marked_dropped: true, value: { score: 10, points_possible: 10 } },
+      { id: 3, type: 'Numeric', points_possible: 10, value: { score: 8, points_possible: 10 } },
+    ] }],
+  };
+  assert.deepStrictEqual(Array.from(data.dropped(markedHigh, new Map([[2, 5]]))), [3], 'editing marked highest drops next highest');
+
+  // 8) Hidden-item weighted category subtotal with PointsNumerator: null; courseTotals honoring null_is_zero; comment-only rows.
+  routes['/d2l/api/le/1.100/18/grades/'] = [
+    { Id: 1, Name: 'Hidden', GradeType: 'Numeric', MaxPoints: 10, CategoryId: 80, IsHidden: true },
+    { Id: 2, Name: 'Essay', GradeType: 'Numeric', MaxPoints: 10, CategoryId: 0, IsHidden: false },
+    { Id: 3, Name: 'Unscored', GradeType: 'Numeric', MaxPoints: 10, CategoryId: 0, IsHidden: false },
+  ];
+  routes['/d2l/api/le/1.100/18/grades/categories/'] = [{ Id: 80, Name: 'SecretLab', Weight: 50, Grades: [] }];
+  routes['/d2l/api/le/1.100/18/grades/setup/'] = { GradingSystem: 'Weighted', IsNullGradeZero: true };
+  routes['/d2l/api/le/1.100/18/grades/values/myGradeValues/'] = [
+    { GradeObjectIdentifier: '80', PointsNumerator: null, PointsDenominator: null, WeightedNumerator: 40, WeightedDenominator: 50, DisplayedGrade: '80 %', GradeObjectType: 9 },
+    { GradeObjectIdentifier: '2', PointsNumerator: null, PointsDenominator: 10, DisplayedGrade: '', Comments: { Text: 'Needs revision' } },
+  ];
+  routes['/d2l/api/le/1.100/18/dropbox/folders/'] = [
+    { Id: 81, Name: 'Essay', DueDate: soon, IsHidden: false, GradeItemId: 2, DropboxType: 1, AllowableFileType: 1 },
+  ];
+  const g18 = await data.grades(18);
+  const secLab = g18.groups.find((x) => x.name === 'SecretLab');
+  assert.ok(secLab && secLab.items[0].value.score === 40 && secLab.items[0].points_possible === 50, 'hidden weighted category shown even when PointsNumerator is null');
+  const essayRow = g18.groups.find((x) => x.name == null).items.find((x) => x.id === 2);
+  assert.strictEqual(essayRow.value.comment, 'Needs revision', 'comment stays readable on Grades');
+  const as18 = await data.assignments(18);
+  assert.strictEqual(as18[0].grade, null, 'comment-only grade row does not mark assignment as graded');
+  assert.strictEqual(as18[0].is_group, true, 'DropboxType 1 mapped to is_group');
+  assert.strictEqual(as18[0].allowable_file_type, 1);
+  assert.deepStrictEqual(Array.from(as18[0].allowed_extensions), ['.pdf'], 'AllowableFileType 1 maps to .pdf');
+  assert.strictEqual(data.canSubmit(as18[0]).ok, false, 'canSubmit rejects group folders');
+  assert.match(data.canSubmit(as18[0]).why, /Group assignments/i);
+  assert.strictEqual((await data.todo([{ id: 18, name: 'Course 18' }])).length, 1, 'comment-only ungraded assignment stays in To Do');
+
+  // courseTotals honors null_is_zero (course 16 has IsNullGradeZero: true).
+  routes['/d2l/api/le/1.100/19/grades/'] = [
+    { Id: 1, Name: 'G1', GradeType: 'Numeric', MaxPoints: 10, CategoryId: 0, IsHidden: false },
+    { Id: 2, Name: 'G2', GradeType: 'Numeric', MaxPoints: 10, CategoryId: 0, IsHidden: false },
+  ];
+  routes['/d2l/api/le/1.100/19/grades/categories/'] = [];
+  routes['/d2l/api/le/1.100/19/grades/setup/'] = { GradingSystem: 'Points', IsNullGradeZero: true };
+  routes['/d2l/api/le/1.100/19/grades/values/myGradeValues/'] = [{ GradeObjectIdentifier: '1', PointsNumerator: 8, PointsDenominator: 10 }];
+  const totals19 = await data.courseTotals([{ id: 19 }]);
+  assert.deepEqual({ ...totals19[0].estimate }, { score: 8, points_possible: 20 }, 'courseTotals counts ungraded as 0 when null_is_zero');
+
+  // 9) RFC 5987 filename* encoding and ASCII-safe fallback in submit().
+  posts.length = 0;
+  const trickyFile = Object.assign(new Blob(['abc'], { type: 'text/plain' }), { name: "café's (final)*v1.txt" });
+  await data.submit(13, 5, trickyFile, '');
+  const trickyBody = await posts[1].opts.body.text();
+  assert.match(trickyBody, /filename="caf_'s \(final\)\*v1\.txt"/, 'ASCII-safe fallback filename');
+  assert.match(trickyBody, /filename\*=UTF-8''caf%C3%A9%27s%20%28final%29%2Av1\.txt/, 'RFC 5987 encodes quote, parens, asterisk');
+
+  // 10) All-day calendar events & " - Due" beating later " - Availability Ends".
+  const later = new Date(Date.now() + 4 * 864e5).toISOString();
+  const calCtx = {
+    ...ctx,
+    BSX: undefined,
+    fetch: async (p) => {
+      if (p === '/d2l/api/versions/') return { ok: true, status: 200, json: async () => routes[p] };
+      if (p.startsWith('/d2l/api/le/1.100/calendar/events/myEvents/')) {
+        return { ok: true, status: 200, json: async () => ({ Objects: [
+          { CalendarEventId: 10, Title: 'Lab 1 - Due', OrgUnitId: 10, OrgUnitName: 'A', StartDateTime: soon, EndDateTime: soon, IsAssociatedWithEntity: true, AssociatedEntity: { AssociatedEntityType: 'Dropbox', AssociatedEntityId: 9, Link: '/due' } },
+          { CalendarEventId: 11, Title: 'Lab 1 - Availability Ends', OrgUnitId: 10, OrgUnitName: 'A', StartDateTime: later, EndDateTime: later, IsAssociatedWithEntity: true, AssociatedEntity: { AssociatedEntityType: 'Dropbox', AssociatedEntityId: 9, Link: '/lock' } },
+          { CalendarEventId: 12, Title: 'Holiday', OrgUnitId: 10, OrgUnitName: 'A', StartDateTime: null, EndDateTime: null, StartDay: '2026-12-05', EndDay: '2026-12-05', IsAllDayEvent: true, IsAssociatedWithEntity: false },
+        ], Next: null }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  calCtx.globalThis = calCtx;
+  vm.createContext(calCtx);
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/client.js'), 'utf8'), calCtx, { filename: 'client.js' });
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/data.js'), 'utf8'), calCtx, { filename: 'data.js' });
+  const cal2 = await calCtx.BSX.data.calendar([10], Date.now(), Date.now() + 10 * 864e5);
+  assert.strictEqual(cal2.length, 2, 'all-day event kept and associated events deduplicated');
+  assert.strictEqual(cal2.find((e) => e.id === 10).title, 'Lab 1 - Due', 'Due event beats later Availability Ends');
+  const hol = cal2.find((e) => e.id === 12);
+  assert.strictEqual(hol.all_day, true);
+  assert.strictEqual(hol.start_at, '2026-12-05');
+
+  // 11) Duplicate-title files across modules are kept; syllabus attachment_url included.
+  routes['/d2l/api/le/1.100/20/content/toc'] = { Modules: [
+    { ModuleId: 1, Title: 'Week 1', IsHidden: false, Topics: [{ TopicId: 101, Title: 'Slides.pdf', TypeIdentifier: 'File', Url: '/w1/Slides.pdf' }], Modules: [] },
+    { ModuleId: 2, Title: 'Week 2', IsHidden: false, Topics: [{ TopicId: 102, Title: 'Slides.pdf', TypeIdentifier: 'File', Url: '/w2/Slides.pdf' }], Modules: [] },
+  ] };
+  const dupFiles = await data.files(20);
+  assert.deepStrictEqual(Array.from(dupFiles, (f) => `${f.id}:${f.module}`), ['101:Week 1', '102:Week 2'], 'duplicate-title files kept by id');
+  routes['/d2l/api/le/1.100/20/overview'] = { Description: { Html: '<p>Hi</p>', Text: 'Hi' }, HasAttachment: true };
+  assert.strictEqual((await data.syllabus(20)).attachment_url, '/d2l/api/le/1.100/20/overview/attachment');
+
+  // 12) client.js: send() throws 401 & calls forget() on login redirect / text/html; 429 retries; token fallback; lpBookmarked guard; user change.
+  let forgottenWrites = [];
+  let retryCount = 0;
+  let xsrfFetched = false;
+  let bookmarkPages = 0;
+  let whoamiResp = { Identifier: '99', FirstName: 'NewUser' };
+  const cStore = {
+    [savedKey]: {
+      userId: '42',
+      entries: {
+        '/d2l/api/versions/': { at: Date.now(), json: JSON.stringify(routes['/d2l/api/versions/']) },
+        '/d2l/api/lp/1.64/users/whoami': { at: Date.now(), json: JSON.stringify({ Identifier: '42', FirstName: 'OldUser' }) },
+        '/d2l/api/le/1.100/secret': { at: Date.now(), json: JSON.stringify({ private: true }) },
+      },
+    },
+  };
+  const cCtx = {
+    ...ctx,
+    BSX: undefined,
+    localStorage: { getItem: () => null },
+    chrome: { storage: { local: {
+      get: async (k) => ({ [k]: cStore[k] }),
+      set: async (o) => { forgottenWrites.push(o[savedKey]); },
+    } } },
+    fetch: async (p, opts = {}) => {
+      if (p === '/d2l/api/versions/') return { ok: true, status: 200, json: async () => routes[p] };
+      if (p === '/d2l/lp/auth/xsrf-tokens') { xsrfFetched = true; return { ok: true, status: 200, json: async () => ({ referrerToken: 'fb-xsrf' }) }; }
+      if (p === '/d2l/lp/auth/oauth2/token') return { ok: opts.headers['X-Csrf-Token'] === 'fb-xsrf', status: 200, json: async () => ({ access_token: 'fb-tok' }) };
+      if (opts.method === 'POST' && p.endsWith('/login-html')) {
+        return { ok: true, status: 200, url: 'https://x.brightspace.com/d2l/login?sessionExpired=1', headers: { get: (k) => (/content-type/i.test(k) ? 'text/html; charset=utf-8' : null) }, text: async () => '<html>Sign in</html>' };
+      }
+      if (opts.method === 'POST' && p.endsWith('/html-only')) {
+        return { ok: true, status: 200, url: p, headers: { get: (k) => (/content-type/i.test(k) ? 'text/html' : null) }, text: async () => '<html>Login</html>' };
+      }
+      if (p === '/d2l/api/le/1.100/rate-limited') {
+        retryCount++;
+        if (retryCount < 3) return { ok: false, status: 429, headers: { get: (k) => (/retry-after/i.test(k) ? '0' : null) }, json: async () => ({}) };
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (p.startsWith('/d2l/api/lp/1.64/loop/')) {
+        bookmarkPages++;
+        return { ok: true, status: 200, json: async () => ({ PagingInfo: { Bookmark: 'same', HasMoreItems: true }, Items: [{ n: bookmarkPages }] }) };
+      }
+      if (p === '/d2l/api/lp/1.64/users/whoami') return { ok: true, status: 200, json: async () => whoamiResp };
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  cCtx.globalThis = cCtx;
+  vm.createContext(cCtx);
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/client.js'), 'utf8'), cCtx, { filename: 'client.js' });
+  // 429 retries up to 2 times and succeeds on attempt 3.
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(await cCtx.BSX.client.le('rate-limited'))), { ok: true });
+  assert.strictEqual(retryCount, 3, '429 retried twice before succeeding');
+  // lpBookmarked stops on repeated bookmark.
+  const looped = await cCtx.BSX.client.lpBookmarked('loop/');
+  assert.strictEqual(looped.length, 2, 'lpBookmarked stops when bookmark repeats');
+  // send() throws 401 on login redirect HTML and uses xsrf-tokens fallback; calls forget() immediately.
+  await assert.rejects(() => cCtx.BSX.client.send('login-html', { body: '{}', type: 'application/json' }), (e) => e.status === 401);
+  assert.strictEqual(xsrfFetched, true, 'token() fell back to /d2l/lp/auth/xsrf-tokens');
+  assert.ok(forgottenWrites.some((w) => w && Object.keys(w.entries || {}).length === 0), 'forget() flushed empty entries immediately');
+  await assert.rejects(() => cCtx.BSX.client.send('html-only', { body: '{}', type: 'application/json' }), (e) => e.status === 401);
+
+  // Shared-browser user change triggers forget() when fresh whoami returns a different Identifier.
+  const uWrites = [];
+  let uRedraws = 0;
+  const uCtx = {
+    ...cCtx,
+    BSX: undefined,
+    chrome: { storage: { local: {
+      get: async (k) => ({ [k]: cStore[k] }),
+      set: async (o) => { uWrites.push(o[savedKey]); },
+    } } },
+  };
+  uCtx.globalThis = uCtx;
+  vm.createContext(uCtx);
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/client.js'), 'utf8'), uCtx, { filename: 'client.js' });
+  uCtx.BSX.client.onChange(() => uRedraws++);
+  assert.strictEqual((await uCtx.BSX.client.lp('users/whoami')).Identifier, '42');
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(uWrites.some((w) => w && Object.keys(w.entries || {}).length === 0), 'user change triggered immediate forget() flush');
+  assert.strictEqual((await uCtx.BSX.client.lp('users/whoami')).Identifier, '99', 'new user cached after forget');
+  assert.ok(uRedraws >= 1, 'listeners notified on user change');
+
+  // 13) Gradescope & Ed: subjectKey edge cases, non-200 error state without caching, region-keyed Ed cache.
+  assert.strictEqual(gs.subjectKey('CS-180'), 'CS180');
+  assert.strictEqual(gs.subjectKey('CS 61A'), 'CS61A');
+  assert.strictEqual(gs.subjectKey('PHYS 201L'), 'PHYS201L');
+  assert.notStrictEqual(gs.subjectKey('MA 16010'), gs.subjectKey('MA 16020'), '5-digit non-00 numbers do not collide');
+  assert.strictEqual(gs.subjectKey('Fall 2026 CS 18000'), 'CS180', 'term prefix skipped');
+  assert.strictEqual(edr.subjectKey('CS-61A'), 'CS61A');
+  assert.notStrictEqual(edr.subjectKey('MA 16010'), edr.subjectKey('MA 16020'));
+
+  let gsCalls = 0;
+  let gsResp = { status: 500, url: 'https://www.gradescope.com/account', html: 'Error' };
+  let edCalls = 0;
+  const intCtx = {
+    console, URL, Date, Math, JSON, Promise, Map, Set, BSX: {},
+    chrome: { runtime: { sendMessage: async (m) => {
+      if (m.type === 'bsx-gradescope') { gsCalls++; return gsResp; }
+      if (m.type === 'bsx-ed') { edCalls++; return { json: { courses: [{ course: { id: edCalls, code: 'CS 180', name: 'Intro', status: 'active' } }] } }; }
+      return {};
+    } } },
+  };
+  intCtx.globalThis = intCtx;
+  vm.createContext(intCtx);
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/gradescope.js'), 'utf8'), intCtx, { filename: 'gradescope.js' });
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/ed.js'), 'utf8'), intCtx, { filename: 'ed.js' });
+  assert.strictEqual((await intCtx.BSX.gradescope.forCourse({ id: 1, course_code: 'CS 180', name: 'CS 180' })).state, 'error', 'HTTP 500 yields error state');
+  gsResp = { status: 200, url: 'https://www.gradescope.com/', html: 'Home' };
+  assert.strictEqual((await intCtx.BSX.gradescope.forCourse({ id: 1, course_code: 'CS 180', name: 'CS 180' })).state, 'signed_out', '500 was not cached; redirect to / is signed_out');
+  gsResp = { status: 200, url: 'https://idp.purdue.edu/saml', html: 'SSO' };
+  assert.strictEqual((await intCtx.BSX.gradescope.forCourse({ id: 1, course_code: 'CS 180', name: 'CS 180' })).state, 'signed_out', 'SSO redirect is signed_out');
+  assert.strictEqual(gsCalls, 3, 'error and signed_out responses were not cached');
+
+  // Gradescope parseAssignments & submitted check (trailing "Late" badge, "Unlinked"/"-" not submitted).
+  intCtx.DOMParser = class {
+    parseFromString(html) {
+      if (html === 'ACC') {
+        const a = { getAttribute: () => '/courses/5', querySelector: (s) => ({ textContent: s.includes('shortname') ? 'CS-180' : 'Intro' }) };
+        return { querySelectorAll: () => [a] };
+      }
+      const mkRow = (title, status) => ({
+        querySelector: (s) => (s === 'th' ? { textContent: title, querySelector: () => null } : null),
+        querySelectorAll: (s) => (s === 'td' ? [{ textContent: status }, { querySelectorAll: () => [] }] : []),
+      });
+      return { querySelectorAll: () => [mkRow('HW1', '8.0 / 10.0 Late'), mkRow('HW2', 'Unlinked'), mkRow('HW3', '-'), mkRow('HW4', 'Submitted'), mkRow('HW5', 'Not Graded')] };
+    }
+  };
+  let gsStep = 0;
+  intCtx.chrome.runtime.sendMessage = async (m) => {
+    if (m.type === 'bsx-gradescope') {
+      gsStep++;
+      if (m.path === '/account') return { status: 200, url: 'https://www.gradescope.com/account', html: 'ACC' };
+      return { status: 200, url: 'https://www.gradescope.com/courses/5', html: 'COURSE' };
+    }
+    edCalls++;
+    return { json: { courses: [{ course: { id: edCalls, code: 'CS 180', name: 'Intro', status: 'active' } }] } };
+  };
+  const gsOk = await intCtx.BSX.gradescope.forCourse({ id: 1, course_code: 'CS 180', name: 'CS 180' });
+  assert.strictEqual(gsOk.state, 'ok');
+  assert.strictEqual(gsOk.items[0].grade.score, 8, 'score parsed with trailing Late text');
+  assert.strictEqual(gsOk.items[0].submitted, true);
+  assert.strictEqual(gsOk.items[1].submitted, false, 'Unlinked is not submitted');
+  assert.strictEqual(gsOk.items[2].submitted, false, 'dash is not submitted');
+  assert.strictEqual(gsOk.items[3].submitted, true, 'Submitted is submitted');
+  assert.strictEqual(gsOk.items[4].submitted, false, 'Not Graded is not submitted');
+
+  const usCourses = await intCtx.BSX.ed.courses('us');
+  const auCourses = await intCtx.BSX.ed.courses('au');
+  assert.notStrictEqual(usCourses[0].id, auCourses[0].id, 'Ed caches separately per region');
+  assert.strictEqual(edCalls, 2);
+  intCtx.BSX.ed.clear();
+  await intCtx.BSX.ed.courses('us');
+  assert.strictEqual(edCalls, 3, 'Ed clear() invalidates region cache');
+
+  // 14) 401/429 errors surface through courseTotals/perCourse instead of being swallowed.
+  const errCtx = {
+    ...ctx,
+    BSX: undefined,
+    fetch: async (p) => {
+      if (p === '/d2l/api/versions/') return { ok: true, status: 200, json: async () => routes[p] };
+      return { ok: false, status: 401, json: async () => ({}) };
+    },
+  };
+  errCtx.globalThis = errCtx;
+  vm.createContext(errCtx);
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/client.js'), 'utf8'), errCtx, { filename: 'client.js' });
+  vm.runInContext(fs.readFileSync(path.join(ext, 'src/data.js'), 'utf8'), errCtx, { filename: 'data.js' });
+  await assert.rejects(() => errCtx.BSX.data.courseTotals([{ id: 10 }]), (e) => e.status === 401, 'courseTotals rethrows 401');
+  await assert.rejects(() => errCtx.BSX.data.recentAnnouncements([{ id: 10, name: 'A' }]), (e) => e.status === 401, 'perCourse rethrows 401');
+
   console.log('data tests ok,', calls.length, 'requests');
 })().catch((e) => { console.error('DATA TESTS FAILED', e); process.exit(1); });

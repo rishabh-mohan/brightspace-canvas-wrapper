@@ -133,6 +133,7 @@ BSX.ui = (() => {
 
   // Links built from API data: this site only.
   function safeHref(url) {
+    if (!url || !String(url).trim()) return null;
     try {
       const u = new URL(url, location.origin);
       return u.origin === location.origin ? u.href : null;
@@ -143,6 +144,7 @@ BSX.ui = (() => {
 
   // Links inside instructor-written text: any http(s) address, nothing else.
   function webHref(url) {
+    if (!url || !String(url).trim()) return null;
     try {
       const u = new URL(url, location.origin);
       return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
@@ -209,38 +211,60 @@ BSX.ui = (() => {
   const THEMES = ['auto', 'light', 'dark'];
   const store = (globalThis.browser || globalThis.chrome)?.storage?.local;
   // todos: the student's own planner items. done / dismissed: keys of items ticked off or hidden.
-  // ed: the Ed Discussion reader (on, token, region, map of Ed course -> Brightspace course).
+  // ed: the Ed Discussion reader (on, hasToken, region, map of Ed course -> Brightspace course).
   // links: outside items the student folded into another item, or kept 'separate'.
-  const settings = { theme: 'auto', courses: {}, dash: 'cards', navOpen: true, calHidden: [], asgBy: 'date', todos: [], done: {}, dismissed: {}, ed: { on: false, token: '', region: 'us', map: {} }, links: {} };
+  const settings = { theme: 'auto', courses: {}, dash: 'cards', navOpen: true, calHidden: [], asgBy: 'date', todos: [], done: {}, dismissed: {}, ed: { on: false, hasToken: false, region: 'us', map: {} }, links: {} };
   async function loadSettings() {
+    let legacyToken = '';
     try {
-      const saved = (await store.get('bsx'))?.bsx;
-      if (!saved) return;
-      if (THEMES.includes(saved.theme)) settings.theme = saved.theme;
-      if (saved.courses && typeof saved.courses === 'object') settings.courses = { ...saved.courses };
-      if (['cards', 'list', 'activity'].includes(saved.dash)) settings.dash = saved.dash;
-      if (typeof saved.navOpen === 'boolean') settings.navOpen = saved.navOpen;
-      if (Array.isArray(saved.calHidden)) settings.calHidden = saved.calHidden.map(Number);
-      if (['date', 'type'].includes(saved.asgBy)) settings.asgBy = saved.asgBy;
-      if (Array.isArray(saved.todos)) settings.todos = saved.todos.filter((t) => t && typeof t.title === 'string' && t.id != null);
-      if (saved.done && typeof saved.done === 'object') settings.done = { ...saved.done };
-      if (saved.dismissed && typeof saved.dismissed === 'object') settings.dismissed = { ...saved.dismissed };
-      if (typeof saved.showAll === 'boolean') settings.showAll = state.showAll = saved.showAll;
-      if (['group', 'due', 'title'].includes(saved.gradeSort)) settings.gradeSort = saved.gradeSort;
-      if (typeof saved.gradescope === 'boolean') settings.gradescope = saved.gradescope;
-      if (typeof saved.seenAt === 'number') settings.seenAt = saved.seenAt;
-      if (typeof saved.overlay === 'boolean') settings.overlay = saved.overlay;
-      if (typeof saved.wideCards === 'boolean') settings.wideCards = saved.wideCards;
-      if (typeof saved.countExcluded === 'boolean') settings.countExcluded = saved.countExcluded;
-      if (saved.confetti && typeof saved.confetti === 'object') settings.confetti = { ...saved.confetti };
-      if (saved.pins && typeof saved.pins === 'object') settings.pins = Object.fromEntries(Object.entries(saved.pins).filter(([, v]) => Array.isArray(v)));
-      if (typeof saved.tasks === 'boolean') settings.tasks = saved.tasks;
-      if (saved.ed && typeof saved.ed === 'object') settings.ed = { on: Boolean(saved.ed.on), token: typeof saved.ed.token === 'string' ? saved.ed.token : '', region: ['us', 'au', 'eu', 'ca'].includes(saved.ed.region) ? saved.ed.region : 'us', map: saved.ed.map && typeof saved.ed.map === 'object' ? { ...saved.ed.map } : {} };
-      if (saved.links && typeof saved.links === 'object') settings.links = { ...saved.links };
-      if (typeof saved.threeDay === 'boolean') settings.threeDay = saved.threeDay;
-      if ([0, 5, 10].includes(saved.taskLimit)) settings.taskLimit = saved.taskLimit;
-      if (typeof saved.clock24 === 'boolean') settings.clock24 = saved.clock24;
-      if (typeof saved.fileText === 'boolean') settings.fileText = saved.fileText;
+      const saved = (await store?.get('bsx'))?.bsx;
+      if (saved) {
+        if (THEMES.includes(saved.theme)) settings.theme = saved.theme;
+        if (saved.courses && typeof saved.courses === 'object') settings.courses = { ...saved.courses };
+        if (['cards', 'list', 'activity'].includes(saved.dash)) settings.dash = saved.dash;
+        if (typeof saved.navOpen === 'boolean') settings.navOpen = saved.navOpen;
+        if (Array.isArray(saved.calHidden)) settings.calHidden = saved.calHidden.map(Number);
+        if (['date', 'type'].includes(saved.asgBy)) settings.asgBy = saved.asgBy;
+        if (Array.isArray(saved.todos)) settings.todos = saved.todos.filter((t) => t && typeof t.title === 'string' && t.id != null);
+        if (saved.done && typeof saved.done === 'object') settings.done = { ...saved.done };
+        if (saved.dismissed && typeof saved.dismissed === 'object') settings.dismissed = { ...saved.dismissed };
+        if (typeof saved.showAll === 'boolean') settings.showAll = state.showAll = saved.showAll;
+        if (['group', 'due', 'title'].includes(saved.gradeSort)) settings.gradeSort = saved.gradeSort;
+        if (typeof saved.gradescope === 'boolean') settings.gradescope = saved.gradescope;
+        if (typeof saved.seenAt === 'number') settings.seenAt = saved.seenAt;
+        if (typeof saved.overlay === 'boolean') settings.overlay = saved.overlay;
+        if (typeof saved.wideCards === 'boolean') settings.wideCards = saved.wideCards;
+        if (typeof saved.countExcluded === 'boolean') settings.countExcluded = saved.countExcluded;
+        if (saved.confetti && typeof saved.confetti === 'object') settings.confetti = { ...saved.confetti };
+        if (saved.pins && typeof saved.pins === 'object') settings.pins = Object.fromEntries(Object.entries(saved.pins).filter(([, v]) => Array.isArray(v)));
+        if (typeof saved.tasks === 'boolean') settings.tasks = saved.tasks;
+        if (saved.ed && typeof saved.ed === 'object') {
+          legacyToken = typeof saved.ed.token === 'string' ? saved.ed.token.trim() : '';
+          const region = ['us', 'au', 'eu', 'ca'].includes(saved.ed.region) ? saved.ed.region : 'us';
+          settings.ed = { on: Boolean(saved.ed.on), hasToken: Boolean(saved.ed.hasToken || legacyToken), region, map: saved.ed.map && typeof saved.ed.map === 'object' ? { ...saved.ed.map } : {} };
+        }
+        if (saved.links && typeof saved.links === 'object') settings.links = { ...saved.links };
+        if (typeof saved.threeDay === 'boolean') settings.threeDay = saved.threeDay;
+        if ([0, 5, 10].includes(saved.taskLimit)) settings.taskLimit = saved.taskLimit;
+        if (typeof saved.clock24 === 'boolean') settings.clock24 = saved.clock24;
+        if (typeof saved.fileText === 'boolean') settings.fileText = saved.fileText;
+      }
+    } catch {}
+    try {
+      const runtime = (globalThis.browser || globalThis.chrome)?.runtime;
+      if (legacyToken && runtime?.sendMessage) {
+        const res = await Promise.resolve(runtime.sendMessage({ type: 'bsx-ed-save', token: legacyToken, region: settings.ed.region })).catch(() => null);
+        if (res && res.ok) {
+          settings.ed.hasToken = true;
+          delete settings.ed.token;
+          saveSettings();
+        } else {
+          settings.ed.hasToken = true;
+        }
+      } else if (runtime?.sendMessage) {
+        const res = await Promise.resolve(runtime.sendMessage({ type: 'bsx-ed-has' })).catch(() => null);
+        if (res && typeof res.hasToken === 'boolean') settings.ed.hasToken = res.hasToken;
+      }
     } catch {}
     applyClock();
   }
@@ -279,7 +303,7 @@ BSX.ui = (() => {
   // Personal items shaped like assignments so every list can show them.
   const personalItems = (from, to, courseIds) =>
     settings.todos
-      .filter((t) => t.due_at && Date.parse(t.due_at) >= from && Date.parse(t.due_at) <= to && (!courseIds || t.course_id == null || courseIds.has(t.course_id)))
+      .filter((t) => t.due_at && Date.parse(t.due_at) >= from && Date.parse(t.due_at) <= to && (!courseIds || courseIds.has(t.course_id ?? null)))
       .map((t) => ({ personal: true, kind: 'todo', source_id: t.id, name: t.title, due_at: t.due_at, course_id: t.course_id ?? null, details: t.details || '', link: t.link || '', grade: null, points_possible: null }));
 
   // The title of a piece of work as a link: the wrapper page for Brightspace work, the
@@ -316,67 +340,119 @@ BSX.ui = (() => {
   function workKey(name) {
     // "hw04" -> "hw 04", so the kind and the number are separate words.
     const n = normName(name).replace(/([a-z])(\d)/g, '$1 $2').replace(/\b(no|number|num)\b/g, ' ');
-    const num = (n.match(/\b0*(\d{1,3})\b/) || [])[1];
-    if (num == null) return null;
-    const kinds = KINDS.filter(([re]) => re.test(n)).map(([, k]) => k);
+    const hits = KINDS.map(([re, k]) => [n.match(re), k]).filter(([m]) => m);
     // "Homework Assignment 4" names two kinds; the more specific one counts.
-    const kind = kinds.find((k) => k !== 'assignment') || kinds[0];
-    return kind ? `${kind} ${Number(num)}` : null;
+    const chosen = hits.find(([, k]) => k !== 'assignment') || hits[0];
+    if (!chosen) return null;
+    const [m, kind] = chosen;
+    const after = n.slice(m.index + m[0].length).match(/\b0*(\d{1,3})(?:st|nd|rd|th)?\b/);
+    const before = after ? null : [...n.slice(0, m.index).matchAll(/\b0*(\d{1,3})(?:st|nd|rd|th)?\b/g)];
+    const num = after ? after[1] : before.length ? before[before.length - 1][1] : null;
+    return num != null ? `${kind} ${Number(num)}` : null;
   }
   function sameWork(a, b) {
     const x = normName(a.name);
     const y = normName(b.name);
     if (!x || !y) return false;
     const ka = workKey(a.name);
-    const named = x === y || (Math.min(x.length, y.length) >= 6 && (x.includes(y) || y.includes(x))) || (ka != null && ka === workKey(b.name));
+    const named = x === y
+      || (Math.min(x.length, y.length) >= 6 && (` ${x} `.includes(` ${y} `) || ` ${y} `.includes(` ${x} `)))
+      || (ka != null && ka === workKey(b.name));
     if (!named) return false;
-    if (!a.due_at || !b.due_at) return true;
+    if (Boolean(a.due_at) !== Boolean(b.due_at)) return false;
+    if (!a.due_at && !b.due_at) return true;
     return Math.abs(Date.parse(a.due_at) - Date.parse(b.due_at)) <= 36 * 3600e3;
   }
   const targetKey = (item) => (item.kind === 'external' ? keyOf(item) : item.id);
 
-  async function externalWork(courses) {
+  const extInFlight = new Map();
+  function externalWork(courses) {
+    const key = courses.map((c) => c.id).sort((a, b) => a - b).join(',');
+    const hit = extInFlight.get(key);
+    if (hit) return hit;
+    let p;
+    p = externalWorkRun(courses).finally(() => {
+      if (extInFlight.get(key) === p) extInFlight.delete(key);
+    });
+    extInFlight.set(key, p);
+    return p;
+  }
+
+  async function externalWorkRun(courses) {
     const parts = [];
     if (settings.gradescope && BSX.gradescope) {
       const has = await Promise.all(courses.map((c) => data.externalTools(c.id).then((tools) => tools.some((t) => /gradescope/i.test(t.title))).catch(() => false)));
       parts.push(BSX.gradescope.forCourses(courses.filter((c, n) => has[n])));
     }
-    if (settings.ed?.on && settings.ed.token && BSX.ed) {
+    if (settings.ed?.on && settings.ed.hasToken && BSX.ed) {
       parts.push(BSX.ed.forCourses(courses, { map: settings.ed.map || {}, region: settings.ed.region || 'us' }).then((r) => {
         edState = r;
         return r.items;
       }));
     }
-    if (!parts.length) return [];
+    if (!parts.length) {
+      for (const c of courses) folded.delete(c.id);
+      return [];
+    }
     const outside = (await Promise.all(parts.map((p) => p.catch(() => [])))).flat();
     const rank = { Gradescope: 0, Ed: 1 };
     outside.sort((a, b) => (rank[a.source] ?? 2) - (rank[b.source] ?? 2));
     const ids = [...new Set(outside.map((x) => x.course_id))];
     const work = new Map(await Promise.all(ids.map((id) => data.assignments(id).then((l) => [id, l]).catch(() => [id, []]))));
     for (const c of courses) folded.set(c.id, new Map());
-    const kept = [];
+    const foldInto = (x, target, auto) => {
+      const bag = folded.get(x.course_id) || new Map();
+      folded.set(x.course_id, bag);
+      const k = targetKey(target);
+      bag.set(k, [...(bag.get(k) || []), { ...x, auto, into: target.name }]);
+    };
+    const foldedKeys = new Set();
+    const explicitTargets = new Set();
+    // Pass 1a: explicit links to a Brightspace assignment.
     for (const x of outside) {
       const link = settings.links[keyOf(x)];
+      if (!link || link === 'separate') continue;
+      const target = (work.get(x.course_id) || []).find((a) => a.id === link);
+      if (!target) continue;
+      foldInto(x, target, false);
+      foldedKeys.add(keyOf(x));
+    }
+    // Pass 1b: explicit links to another outside item (e.g. Gradescope -> Ed).
+    for (const x of outside) {
+      const xk = keyOf(x);
+      if (foldedKeys.has(xk) || explicitTargets.has(xk)) continue;
+      const link = settings.links[xk];
+      if (!link || link === 'separate') continue;
+      const target = outside.find((t) => t.course_id === x.course_id && t.source !== x.source && keyOf(t) === link && !foldedKeys.has(keyOf(t)));
+      if (!target) continue;
+      foldInto(x, target, false);
+      foldedKeys.add(xk);
+      explicitTargets.add(keyOf(target));
+    }
+    // Pass 2: remaining items stay separate / as explicit targets, or auto-match.
+    const kept = [];
+    for (const x of outside) {
+      const xk = keyOf(x);
+      if (foldedKeys.has(xk)) continue;
+      const link = settings.links[xk];
+      if (link === 'separate' || explicitTargets.has(xk)) {
+        kept.push(x);
+        continue;
+      }
       const mine = work.get(x.course_id) || [];
-      const others = kept.filter((k) => k.course_id === x.course_id && k.source !== x.source);
-      let target = null;
-      if (link && link !== 'separate') target = mine.find((a) => a.id === link) || others.find((k) => keyOf(k) === link) || null;
-      else if (!link) target = mine.find((a) => sameWork(a, x)) || others.find((k) => sameWork(k, x)) || null;
+      const target = mine.find((a) => sameWork(a, x)) || kept.find((k) => k.course_id === x.course_id && k.source !== x.source && sameWork(k, x)) || null;
       if (!target) {
         kept.push(x);
         continue;
       }
-      const bag = folded.get(x.course_id) || new Map();
-      folded.set(x.course_id, bag);
-      const k = targetKey(target);
-      bag.set(k, [...(bag.get(k) || []), { ...x, auto: !link, into: target.name }]);
+      foldInto(x, target, true);
     }
     return kept;
   }
 
   // Announcements from outside sites (Ed, when it is switched on) for the given courses.
   function outsideAnnouncements(courses) {
-    if (!settings.ed?.on || !settings.ed.token || !BSX.ed) return Promise.resolve([]);
+    if (!settings.ed?.on || !settings.ed.hasToken || !BSX.ed) return Promise.resolve([]);
     return BSX.ed.announcements(courses, { map: settings.ed.map || {}, region: settings.ed.region || 'us' }).catch(() => []);
   }
 
@@ -442,7 +518,8 @@ BSX.ui = (() => {
         h('label', null, 'Link (optional)', link),
         h('label', null, 'Details', details),
         h('div', { class: 'row', style: 'justify-content:flex-end;margin-top:6px' }, t ? button('Delete', remove) : null, button('Cancel', close), button('Save', save, 'primary'))));
-    overlay.addEventListener('keydown', (ev) => ev.key === 'Escape' && close());
+    overlay._bsxClose = close;
+    overlay.addEventListener('keydown', (ev) => ev.key === 'Escape' && (ev.stopPropagation(), close()));
     frame.app.append(overlay);
     title.focus();
   }
@@ -459,7 +536,7 @@ BSX.ui = (() => {
   const PLURAL = { assignment: 'assignments', quiz: 'quizzes', discussion: 'discussions' };
   const courseHref = (id, section, item) => `#/courses/${id}${section ? `/${section}` : ''}${item != null ? `/${item}` : ''}`;
   // Work read from an outside tool links straight to that tool.
-  const itemHref = (courseId, a) => (a.kind === 'external' ? a.html_url : courseHref(courseId, PLURAL[a.kind], a.source_id));
+  const itemHref = (courseId, a) => (a.kind === 'external' ? webHref(a.html_url) || '#/' : courseHref(courseId, PLURAL[a.kind], a.source_id));
   // A Brightspace address for an assignment or quiz, mapped to the wrapper's page for it.
   function wrapHref(url) {
     try {
@@ -500,6 +577,7 @@ BSX.ui = (() => {
       : h('div', { class: 'skel', 'aria-busy': 'true' }, h('span', { class: 'sr' }, placeholder), h('i'), h('i'), h('i', { class: 'short' }));
     promise
       .then((value) => {
+        if (!box.isConnected) return;
         const built = [build(value)].flat(Infinity).filter(Boolean);
         if (optional && !built.length) return;
         box.hidden = false;
@@ -508,10 +586,10 @@ BSX.ui = (() => {
         box.replaceChildren(...(built.length ? built : [h('div', { class: 'muted small pad' }, 'Nothing for now.')]));
         // A page redrawn in place (ticking an item, changing a setting) keeps its scroll position
         // even though this block arrived after the redraw.
-        if (frame && keepScroll != null) frame.main.scrollTop = keepScroll;
+        if (box.isConnected && frame && keepScroll != null) frame.main.scrollTop = keepScroll;
       })
       .catch((e) => {
-        if (optional) return;
+        if (!box.isConnected || optional) return;
         box.className = 'muted small pad';
         box.removeAttribute('aria-busy');
         box.textContent = `Unavailable. ${e.message || e}`;
@@ -587,7 +665,7 @@ BSX.ui = (() => {
       try {
         u = decodeURIComponent(hash.slice('#/open?u='.length));
       } catch {}
-      if (/^\/d2l\//.test(u) && !/^\/d2l\/api\//i.test(u)) return { view: 'open', nav: null, u };
+      if (/^\/d2l\//.test(u) && !RAW.test(u)) return { view: 'open', nav: null, u };
       return { view: 'dashboard', nav: 'dashboard' };
     }
     let m = hash.match(/^#\/calendar(?:\/(\d{4})-(\d{2}))?$/);
@@ -600,6 +678,8 @@ BSX.ui = (() => {
   const reload = () => {
     client.clear();
     if (BSX.gradescope) BSX.gradescope.clear();
+    if (BSX.ed) BSX.ed.clear();
+    extInFlight.clear();
     render();
   };
   // Show a Brightspace page as it is, without the wrapper: a page loaded once without it.
@@ -608,7 +688,7 @@ BSX.ui = (() => {
     try {
       sessionStorage.setItem('bsx.off', '1');
     } catch {}
-    location.assign(`${u}#brightspace`);
+    location.assign(`${String(u).replace(/#brightspace$/i, '')}#brightspace`);
   }
   // The Brightspace page that matches the wrapper page being shown, for the Brightspace switch.
   function brightspacePage(r) {
@@ -684,7 +764,7 @@ BSX.ui = (() => {
       } catch {
         return; // another site (a tool or the sign-in page): leave it be
       }
-      if (/^\/d2l\/login/i.test(path)) return location.assign(path); // signed out: sign in at the top
+      if (RAW.test(path)) return location.assign(path); // sign-in, quiz attempt, or other raw page: open at the top
       const target = detectEntry(f.contentWindow.location.pathname, f.contentWindow.location.search);
       if (target && path !== r.u) return location.assign(path); // a page the wrapper replaces
       if (path !== r.u) history.replaceState(null, '', `${location.pathname}${location.search}#/open?u=${encodeURIComponent(path)}`);
@@ -734,8 +814,8 @@ BSX.ui = (() => {
       const tip = (title, text) => h('div', { class: 'tip' }, h('div', { class: 'tname' }, title), h('div', { class: 'muted small' }, text));
       return [
         h('div', { class: 'trayhead' }, h('h2', null, 'Help'), close),
-        tip('What this is', 'A Canvas-style view of your Brightspace courses. The only change it makes on Brightspace is handing in an assignment file when you press Submit Assignment.'),
-        tip('Doing the work', 'Start Assignment hands in a file from here. Quizzes, discussion posts and text submissions open the real Brightspace page.'),
+        tip('What this is', 'A Canvas-style view of your Brightspace courses. The only changes it makes on Brightspace are handing in an assignment file when you press Submit Assignment and posting a discussion reply when you press Post Reply.'),
+        tip('Doing the work', 'Start Assignment hands in a file from here, and Reply posts to a discussion from here. Quizzes and text submissions open the real Brightspace page.'),
         h('button', { class: 'trayitem', type: 'button', onclick: () => { openTray(null); shortcutsDialog(); } }, ic('keyboard', 18), ' Keyboard shortcuts (press ?)'),
         h('button', { class: 'trayitem', type: 'button', onclick: () => { openTray(null); if (BSX.ui.searchDialog) BSX.ui.searchDialog(); } }, ic('search', 18), ' Search all courses (s or Ctrl+K)'),
         tip('Search', 'Finds modules, files, assignments, quizzes, discussions and announcements, even with small typos. With nothing typed, it lists what is due in the next two weeks. To find words inside PDFs and images too, turn on Search inside files in Account.'),
@@ -761,14 +841,14 @@ BSX.ui = (() => {
       h('div', { class: 'seg' }, [false, true].map((on) => h('button', { type: 'button', class: Boolean(settings.gradescope) === on ? 'on' : null, onclick: () => { settings.gradescope = on; saveSettings(); reload(); openTray('account'); } }, on ? 'Read it' : 'Off'))),
       h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'When on, courses with a Gradescope link also show your Gradescope assignments, due dates and scores. It reads two Gradescope pages with your own Gradescope sign-in and changes nothing there.'),
       h('div', { class: 'traylabel' }, 'Ed Discussion'),
-      h('div', { class: 'seg' }, [false, true].map((on) => h('button', { type: 'button', class: Boolean(settings.ed.on) === on ? 'on' : null, onclick: () => { settings.ed.on = on; saveSettings(); if (on && !settings.ed.token) { openTray(null); location.hash = '#/connections'; return; } reload(); openTray('account'); } }, on ? 'Read it' : 'Off'))),
+      h('div', { class: 'seg' }, [false, true].map((on) => h('button', { type: 'button', class: Boolean(settings.ed.on) === on ? 'on' : null, onclick: () => { settings.ed.on = on; saveSettings(); if (on && !settings.ed.hasToken) { openTray(null); location.hash = '#/connections'; return; } reload(); openTray('account'); } }, on ? 'Read it' : 'Off'))),
       h('a', { class: 'trayitem', href: '#/connections' }, 'Connected sites: Ed token, course matching, overlaps'),
       h('div', { class: 'traylabel' }, 'Pages'),
       h('a', { class: 'trayitem', href: '#/grades' }, 'Grades for all courses'),
       h('a', { class: 'trayitem', href: '#/courses' }, 'All Courses'),
       h('a', { class: 'trayitem', href: '#/groups' }, 'Groups'),
       h('button', { class: 'trayitem', type: 'button', onclick: turnOff }, 'Show the original Brightspace page'),
-      h('p', { class: 'muted small', style: 'padding:14px 4px 0' }, 'Reads your Brightspace data, and hands in assignment files when you press Submit Assignment. Quizzes and posting happen in Brightspace.'),
+      h('p', { class: 'muted small', style: 'padding:14px 4px 0' }, 'Reads your Brightspace data, hands in assignment files when you press Submit Assignment, and posts discussion replies when you press Post Reply. Quizzes and text submissions happen in Brightspace.'),
     ];
   }
 
@@ -799,7 +879,6 @@ BSX.ui = (() => {
     const tray = h('div', { class: 'tray', hidden: true });
     const main = h('div', { class: 'main' });
     const app = h('div', { class: 'app', 'data-theme': settings.theme }, rail, tray, main);
-    app.addEventListener('keydown', (ev) => ev.key === 'Escape' && state.tray && openTray(null));
     main.addEventListener('click', () => state.tray && openTray(null));
     main.addEventListener('click', animateDetails);
     for (const type of ['wheel', 'touchmove', 'keydown']) main.addEventListener(type, () => (keepScroll = null), { passive: true });
@@ -898,6 +977,7 @@ BSX.ui = (() => {
           return render();
         }
         const courses = entry.id ? await data.courses() : [];
+        if (id !== renderId) return;
         const known = courses.some((c) => c.id === entry.id);
         let target;
         if (entry.kind === 'home') target = known ? courseHref(entry.id) : '#/';
@@ -955,7 +1035,7 @@ BSX.ui = (() => {
   }
 
   // ---- small popup menu (Canvas's ⋮ menus) ---------------------------------
-  // items: [{ label, on, onclick }] or null for a divider.
+  // items: [{ label, on, onclick, disabled, title }] or null for a divider.
   function menu(label, items, icon = 'dots') {
     const pop = h('div', { class: 'menu', role: 'menu', hidden: true });
     const btn = h('button', { class: 'iconbtn', type: 'button', 'aria-label': label, title: label, 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, ic(icon, 22));
@@ -965,7 +1045,7 @@ BSX.ui = (() => {
       document.removeEventListener('click', away, true);
     };
     const away = (ev) => !ev.composedPath().includes(wrap) && shut();
-    pop.append(...items.map((it) => (it ? h('button', { type: 'button', role: it.on != null ? 'menuitemradio' : 'menuitem', 'aria-checked': it.on != null ? String(Boolean(it.on)) : null, class: it.on ? 'on' : null, onclick: () => { shut(); it.onclick(); } }, h('span', { class: 'mcheck' }, it.on ? ic('check', 16) : null), it.label) : h('div', { class: 'mdiv' }))));
+    pop.append(...items.map((it) => (it ? h('button', { type: 'button', role: it.on != null ? 'menuitemradio' : 'menuitem', 'aria-checked': it.on != null ? String(Boolean(it.on)) : null, class: it.on ? 'on' : null, disabled: Boolean(it.disabled), title: it.title || null, onclick: () => { if (it.disabled) return; shut(); if (it.onclick) it.onclick(); } }, h('span', { class: 'mcheck' }, it.on ? ic('check', 16) : null), it.label) : h('div', { class: 'mdiv' }))));
     btn.addEventListener('click', () => {
       const open = pop.hidden;
       // Open towards the side with room: on a phone the button can sit near the left menu.
@@ -978,15 +1058,15 @@ BSX.ui = (() => {
       btn.setAttribute('aria-expanded', String(open));
       if (open) {
         document.addEventListener('click', away, true);
-        pop.querySelector('button')?.focus();
+        pop.querySelector('button:not([disabled])')?.focus();
       } else shut();
     });
     pop.addEventListener('keydown', (ev) => {
-      const all = [...pop.querySelectorAll('button')];
+      const all = [...pop.querySelectorAll('button:not([disabled])')];
       const at = all.indexOf(root.activeElement);
       if (ev.key === 'Escape') { ev.stopPropagation(); shut(); btn.focus(); }
-      else if (ev.key === 'ArrowDown') { ev.preventDefault(); all[(at + 1) % all.length].focus(); }
-      else if (ev.key === 'ArrowUp') { ev.preventDefault(); all[(at - 1 + all.length) % all.length].focus(); }
+      else if (ev.key === 'ArrowDown' && all.length) { ev.preventDefault(); all[(at + 1) % all.length].focus(); }
+      else if (ev.key === 'ArrowUp' && all.length) { ev.preventDefault(); all[at < 0 ? all.length - 1 : (at - 1 + all.length) % all.length].focus(); }
     });
     const wrap = h('div', { class: 'menuwrap' }, btn, pop);
     return wrap;
@@ -1033,6 +1113,7 @@ BSX.ui = (() => {
       h('div', { class: 'dialog', role: 'dialog', 'aria-label': 'Keyboard shortcuts' },
         h('div', { class: 'trayhead' }, h('h2', null, 'Keyboard Shortcuts'), h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, ic('close'))),
         h('table', { class: 'grid tight keys' }, h('tbody', null, SHORTCUTS.map(([k, what]) => h('tr', null, h('td', null, k.split(' ').map((part) => (part === 'then' || part === '/' ? ` ${part} ` : h('kbd', null, part)))), h('td', null, what)))))));
+    overlay._bsxClose = close;
     frame.app.append(overlay);
     overlay.querySelector('.iconbtn').focus();
   }
@@ -1040,13 +1121,31 @@ BSX.ui = (() => {
   const GO = { d: '#/', c: '#/courses', l: '#/calendar', i: '#/inbox', g: '#/grades', p: '#/groups' };
   let pendingG = 0;
   function onKey(ev) {
+    if (!frame || route().view === 'off') return;
+    if (ev.key === 'Escape') {
+      const modals = root.querySelectorAll('.modal');
+      if (modals.length) {
+        const top = modals[modals.length - 1];
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (typeof top._bsxClose === 'function') top._bsxClose();
+        else top.remove();
+        return;
+      }
+      if (state.tray) {
+        ev.preventDefault();
+        openTray(null);
+      }
+      return;
+    }
+    if (root.querySelector('.modal')) return;
     // Ctrl+K (⌘K on a Mac) opens search from anywhere in the wrapper, even while typing.
-    if (frame && (ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'k' && route().view !== 'off' && BSX.ui.searchDialog) {
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'k' && BSX.ui.searchDialog) {
       ev.preventDefault();
       BSX.ui.searchDialog();
       return;
     }
-    if (!frame || ev.ctrlKey || ev.metaKey || ev.altKey || route().view === 'off') return;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const target = ev.composedPath()[0];
     if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
     const k = ev.key;
@@ -1105,19 +1204,24 @@ BSX.ui = (() => {
     root.addEventListener('click', interceptLinks);
     loadFonts();
     window.addEventListener('hashchange', updateBadge);
-    loadSettings().then(() => setTimeout(updateBadge, 3000));
     // Pages draw first from the answers saved on the last visit; when Brightspace's real
     // answers differ, redraw in place, unless the student is typing or has a dialog open.
     client.onChange(() => {
       const busy = root.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(root.activeElement.tagName);
+      const dirty = root.querySelector('.modal, .wi.changed, .card .edit, .wi-bar')
+        || [...root.querySelectorAll('.submitbox input[type="file"]')].some((i) => i.files && i.files.length)
+        || [...root.querySelectorAll('.replybox textarea')].some((t) => t.value.trim());
       // A framed Brightspace page is not redrawn: that would reload it and lose its state.
-      if (!busy && !root.querySelector('.modal, .wi.changed') && !['off', 'open'].includes(route().view)) render();
+      if (!busy && !dirty && !['off', 'open'].includes(route().view)) render();
     });
-    loadSettings().then(render);
+    loadSettings().then(() => {
+      render();
+      setTimeout(updateBadge, 3000);
+    });
   }
 
   return {
-    h, ic, safeHref, cleanHtml, prose, plainOf, clip, num, pct, fmt, applyClock, when, dayKey, bytes, DAY, COLORS,
+    h, ic, safeHref, webHref, cleanHtml, prose, plainOf, clip, num, pct, fmt, applyClock, when, dayKey, bytes, DAY, COLORS,
     settings, saveSettings, colorOf, nameOf, focusCourses, state,
     keyOf, isDone, isDismissed, setFlag, personalItems, todoDialog, itemLink, externalWork, alsoOn, alsoChips, setLink, sameWork, workKey, outsideAnnouncements, edStatus: () => edState, folded,
     courseHref, itemHref, wrapHref, bs, PLURAL,

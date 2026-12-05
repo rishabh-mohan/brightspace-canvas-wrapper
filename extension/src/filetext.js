@@ -11,11 +11,16 @@ BSX.filetext = (() => {
   const MAX_CHARS = 100e3; // text kept per file
   const MAX_TOTAL = 20e6; // characters kept in all; the least recently read files go first
   const TIMEOUT = 3 * 60e3; // one file, OCR included
+  const LOAD_TIMEOUT = 15e3; // reader iframe load + MessageChannel handshake
+  const DOWNLOAD_TIMEOUT = 60e3; // single file download
   const IMAGE = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp' };
+  const err = (msg, props) => Object.assign(new Error(msg), props);
 
-  // 'pdf', 'image' or null, from the file's path (module File items carry it in `url`).
+  // 'pdf', 'image' or null, from the file's path (or title if the path has no extension).
   function kindOf(item) {
-    const ext = (String(item.url || item.title || '').split(/[?#]/)[0].match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
+    if (!item) return null;
+    const urlPath = String(item.url || '').split(/[?#]/)[0];
+    const ext = (urlPath.match(/\.([a-z0-9]+)$/i) || String(item.title || '').trim().match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
     if (ext === 'pdf') return { kind: 'pdf', mime: 'application/pdf' };
     if (IMAGE[ext]) return { kind: 'image', mime: IMAGE[ext] };
     return null;
@@ -23,26 +28,51 @@ BSX.filetext = (() => {
   // A changed file gets a new key, so it is read again.
   const keyOf = (course, item) => `${course}:${item.id}:${item.updated_at || ''}`;
 
+  let gen = 0;
+  let resetGen = 0;
+  let currentAbort = null;
+
   let saved = new Map(); // key -> { at, text, ocr }
   const ready = (async () => {
     try {
-      const v = (await store.get(KEY))?.[KEY];
+      const v = (await store?.get(KEY))?.[KEY];
+      if (resetGen !== 0) return;
       if (v && typeof v === 'object') for (const [k, e] of Object.entries(v)) if (e && typeof e.text === 'string') saved.set(k, e);
     } catch {}
   })();
+
+  const isQuotaError = (e) => e?.name === 'QuotaExceededError' || /QuotaExceeded|QUOTA_BYTES|quota/i.test(String(e?.message || e));
+  function snapshot() {
+    const out = {};
+    let total = 0;
+    for (const [k, e] of [...saved.entries()].sort((a, b) => b[1].at - a[1].at)) {
+      if ((total += e.text.length) > MAX_TOTAL) break;
+      out[k] = e;
+    }
+    return out;
+  }
+  async function flush(myReset) {
+    if (!store || myReset !== resetGen) return;
+    try {
+      await store.set({ [KEY]: snapshot() });
+    } catch (e) {
+      if (!isQuotaError(e) || myReset !== resetGen || saved.size === 0) return;
+      const oldest = [...saved.entries()].sort((a, b) => a[1].at - b[1].at);
+      const drop = Math.max(1, Math.ceil(oldest.length * 0.25));
+      for (let i = 0; i < drop; i++) saved.delete(oldest[i][0]);
+      if (myReset !== resetGen) return;
+      try {
+        await store.set({ [KEY]: snapshot() });
+      } catch {}
+    }
+  }
   let saveTimer = null;
   function persist() {
+    const myReset = resetGen;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      const out = {};
-      let total = 0;
-      for (const [k, e] of [...saved.entries()].sort((a, b) => b[1].at - a[1].at)) {
-        if ((total += e.text.length) > MAX_TOTAL) break;
-        out[k] = e;
-      }
-      try {
-        store.set({ [KEY]: out });
-      } catch {}
+      saveTimer = null;
+      flush(myReset);
     }, 1000);
   }
   function remember(course, item, entry) {
@@ -56,57 +86,141 @@ BSX.filetext = (() => {
   const src = api?.runtime?.getURL ? api.runtime.getURL('ocr/ocr.html') : '/ext/ocr/ocr.html';
   const origin = new URL(src, location.href).origin;
   let frame = null;
+  let port = null;
   let frameReady = null;
+  let framePending = null; // { resolve, reject, timer } while handshake is in flight
   const waiting = new Map(); // id -> { done, fail, timer }
   let nextId = 1;
-  addEventListener('message', (ev) => {
-    if (!frame || ev.source !== frame.contentWindow || ev.origin !== origin || !ev.data) return;
+
+  function destroyFrame() {
+    if (port) {
+      port.onmessage = null;
+      try { port.postMessage({ type: 'bsx-close' }); } catch {}
+      try { port.close(); } catch {}
+      port = null;
+    }
+    if (frame) {
+      frame.onload = null;
+      frame.onerror = null;
+      try { frame.remove(); } catch {}
+      frame = null;
+    }
+    frameReady = null;
+  }
+  function failReader(f, error) {
+    if (f && f !== frame) return;
+    const p = framePending;
+    framePending = null;
+    if (p) clearTimeout(p.timer);
+    destroyFrame();
+    if (p) p.reject(error);
+  }
+  function handlePortMessage(myPort, ev) {
+    if (myPort !== port || !ev.data) return;
     const m = ev.data;
-    if (m.type === 'bsx-text-ready') frameReady.resolve();
+    if (m.type === 'bsx-ready') {
+      if (framePending) {
+        const p = framePending;
+        framePending = null;
+        clearTimeout(p.timer);
+        p.resolve();
+      }
+      return;
+    }
     if (m.type !== 'bsx-text' || !waiting.has(m.id)) return;
     const w = waiting.get(m.id);
     waiting.delete(m.id);
     clearTimeout(w.timer);
     if (m.error) w.fail(new Error(m.error));
     else w.done({ text: String(m.text || ''), ocr: Boolean(m.ocr), partial: Boolean(m.partial) });
-  });
-  function reader() {
+  }
+  function reader(myGen) {
+    if (myGen !== gen) return Promise.reject(err('Cancelled.', { cancelled: true }));
     if (!frame) {
-      let resolve;
-      frameReady = Object.assign(new Promise((r) => (resolve = r)), { resolve: () => resolve() });
-      frame = document.createElement('iframe');
-      frame.src = src;
-      frame.title = 'File text reader';
-      frame.setAttribute('aria-hidden', 'true');
-      frame.tabIndex = -1;
-      frame.style.cssText = 'position:fixed;width:1px;height:1px;left:-10px;top:-10px;border:0;opacity:0;pointer-events:none';
-      document.documentElement.append(frame);
+      const f = document.createElement('iframe');
+      f.title = 'File text reader';
+      f.setAttribute('aria-hidden', 'true');
+      f.tabIndex = -1;
+      f.style.cssText = 'position:fixed;width:1px;height:1px;left:-10px;top:-10px;border:0;opacity:0;pointer-events:none';
+      frame = f;
+      frameReady = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => failReader(f, err('File text reader took too long to load.', { transient: true })), LOAD_TIMEOUT);
+        framePending = { resolve, reject, timer };
+      });
+      f.onload = () => {
+        if (myGen !== gen || f !== frame || !f.contentWindow || port) return;
+        try {
+          const channel = new MessageChannel();
+          const p = channel.port1;
+          port = p;
+          p.onmessage = (ev) => handlePortMessage(p, ev);
+          f.contentWindow.postMessage({ type: 'bsx-init' }, origin, [channel.port2]);
+        } catch {
+          failReader(f, err('Could not start file text reader.', { transient: true }));
+        }
+      };
+      f.onerror = () => failReader(f, err('Could not load file text reader.', { transient: true }));
+      f.src = src;
+      document.documentElement.append(f);
     }
     return frameReady;
   }
-  async function read(bytes, kind, mime) {
-    await reader();
+  async function read(bytes, kind, mime, myGen) {
+    if (myGen !== gen) throw err('Cancelled.', { cancelled: true });
+    await reader(myGen);
+    if (myGen !== gen || !port) throw err('Cancelled.', { cancelled: true });
     const id = nextId++;
     return new Promise((done, fail) => {
       const timer = setTimeout(() => {
         waiting.delete(id);
-        fail(new Error('Reading the file took too long.'));
+        fail(err('Reading the file took too long.', { transient: true }));
       }, TIMEOUT);
       waiting.set(id, { done, fail, timer });
-      frame.contentWindow.postMessage({ type: 'bsx-text', id, kind, mime, bytes }, origin, [bytes]);
+      try {
+        port.postMessage({ type: 'bsx-text', id, kind, mime, bytes }, [bytes]);
+      } catch (e) {
+        waiting.delete(id);
+        clearTimeout(timer);
+        fail(err(String(e?.message || e), { transient: true }));
+      }
     });
   }
 
-  async function download(url) {
-    const res = await fetch(url, { credentials: 'same-origin' });
-    if (!res.ok) throw new Error(`Brightspace answered ${res.status}.`);
-    const type = res.headers.get('content-type') || '';
-    if (/text\/html/i.test(type)) throw new Error('Brightspace sent a page instead of the file (signed out?).');
-    const size = Number(res.headers.get('content-length'));
-    if (size > MAX_BYTES) throw new Error('Too large to read.');
-    const bytes = await res.arrayBuffer();
-    if (bytes.byteLength > MAX_BYTES) throw new Error('Too large to read.');
-    return bytes;
+  async function download(url, myGen) {
+    if (myGen !== gen) throw err('Cancelled.', { cancelled: true });
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    if (ac) currentAbort = ac;
+    let timedOut = false;
+    const timer = ac ? setTimeout(() => { timedOut = true; ac.abort(); }, DOWNLOAD_TIMEOUT) : null;
+    try {
+      const res = await fetch(url, ac ? { credentials: 'same-origin', signal: ac.signal } : { credentials: 'same-origin' });
+      if (/\/d2l\/login/i.test(res.url || '') || res.status === 401) {
+        throw err('Brightspace session expired (signed out).', { transient: true, signedOut: true });
+      }
+      if (res.status === 403 || res.status === 429 || res.status >= 500) {
+        throw err(`Brightspace answered ${res.status}.`, { transient: true });
+      }
+      if (!res.ok) throw new Error(`Brightspace answered ${res.status}.`);
+      const type = res.headers?.get?.('content-type') || '';
+      if (/text\/html/i.test(type)) {
+        throw err('Brightspace sent a page instead of the file (signed out?).', { transient: true, signedOut: true });
+      }
+      const size = Number(res.headers?.get?.('content-length'));
+      if (size > MAX_BYTES) throw new Error('Too large to read.');
+      const bytes = await res.arrayBuffer();
+      if (myGen !== gen) throw err('Cancelled.', { cancelled: true });
+      if (bytes.byteLength > MAX_BYTES) throw new Error('Too large to read.');
+      return bytes;
+    } catch (e) {
+      if (myGen !== gen) throw err('Cancelled.', { cancelled: true });
+      if (timedOut) throw err('Downloading the file took too long.', { transient: true });
+      if (e?.name === 'AbortError') throw err('Cancelled.', { cancelled: true });
+      if (e instanceof TypeError || e?.name === 'TypeError') throw err(e.message || 'Network error.', { transient: true });
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (ac && currentAbort === ac) currentAbort = null;
+    }
   }
 
   // ---- for search ------------------------------------------------------------------
@@ -118,29 +232,56 @@ BSX.filetext = (() => {
   // a file that could not be read; it is not tried again until it changes).
   let running = null;
   async function index(files, { onEach = () => {}, onProgress = () => {} } = {}) {
+    const myGen = gen;
     await ready;
+    if (myGen !== gen) return;
     const todo = files.filter(({ course, item }) => kindOf(item) && item.file_url && !saved.has(keyOf(course, item)));
-    if (running) await running.catch(() => {}); // one indexing run at a time
-    running = (async () => {
-      let n = 0;
-      for (const { course, item } of todo) {
-        onProgress(n++, todo.length, item);
-        if (saved.has(keyOf(course, item))) continue; // read meanwhile by another run
-        const { kind, mime } = kindOf(item);
-        let entry;
-        try {
-          const r = await read(await download(item.file_url), kind, mime);
-          entry = { text: r.text.slice(0, MAX_CHARS), ocr: r.ocr };
-        } catch (e) {
-          if (/signed out/i.test(e.message)) throw e;
-          entry = { text: '', failed: String(e.message || e).slice(0, 200) };
+    while (running) {
+      await running.catch(() => {}); // one indexing run at a time
+      if (myGen !== gen) return;
+    }
+    let run;
+    let done = false;
+    run = (async () => {
+      try {
+        let n = 0;
+        for (const { course, item } of todo) {
+          if (myGen !== gen) return;
+          onProgress(n++, todo.length, item);
+          if (myGen !== gen) return;
+          const existing = saved.get(keyOf(course, item));
+          if (existing) {
+            if (myGen === gen) onEach(course, item, existing.text);
+            continue; // read meanwhile by another run
+          }
+          const { kind, mime } = kindOf(item);
+          let entry;
+          try {
+            const bytes = await download(item.file_url, myGen);
+            if (myGen !== gen) return;
+            const r = await read(bytes, kind, mime, myGen);
+            if (myGen !== gen) return;
+            entry = { text: r.text.slice(0, MAX_CHARS), ocr: r.ocr };
+          } catch (e) {
+            if (myGen !== gen || e?.cancelled) return;
+            if (e?.signedOut || /signed out/i.test(e?.message || '')) throw e;
+            if (e?.transient) continue;
+            entry = { text: '', failed: String(e?.message || e).slice(0, 200) };
+          }
+          if (myGen !== gen) return;
+          remember(course, item, entry);
+          if (myGen !== gen) return;
+          onEach(course, item, entry.text);
         }
-        remember(course, item, entry);
-        onEach(course, item, entry.text);
+        if (myGen !== gen) return;
+        onProgress(todo.length, todo.length, null);
+      } finally {
+        done = true;
+        if (running === run) running = null;
       }
-      onProgress(todo.length, todo.length, null);
     })();
-    return running;
+    if (!done) running = run;
+    return run;
   }
 
   // How many of these files can be read, and how many still need reading.
@@ -150,11 +291,35 @@ BSX.filetext = (() => {
     return { readable: readable.length, todo: readable.filter(({ course, item }) => !saved.has(keyOf(course, item))).length };
   }
 
-  // Signed out, or the student turned the feature off: drop all kept text.
-  function forget() {
-    saved = new Map();
-    persist();
+  // Cancel any in-flight download or read and tear down the reader iframe.
+  function stop() {
+    gen++;
+    if (currentAbort) {
+      const ac = currentAbort;
+      currentAbort = null;
+      try { ac.abort(); } catch {}
+    }
+    for (const w of waiting.values()) {
+      clearTimeout(w.timer);
+      w.fail(err('Cancelled.', { cancelled: true }));
+    }
+    waiting.clear();
+    failReader(null, err('Cancelled.', { cancelled: true }));
   }
 
-  return { kindOf, textOf, index, status, forget, ready };
+  // Signed out, or the student turned the feature off: drop all kept text.
+  function forget() {
+    resetGen++;
+    stop();
+    saved = new Map();
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    if (store) {
+      try {
+        Promise.resolve(store.set({ [KEY]: {} })).catch(() => {});
+      } catch {}
+    }
+  }
+
+  return { kindOf, textOf, index, status, stop, forget, ready };
 })();

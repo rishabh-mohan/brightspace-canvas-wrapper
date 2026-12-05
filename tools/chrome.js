@@ -28,6 +28,7 @@ function build(out, { dev = false } = {}) {
     m.host_permissions.push('http://localhost/*');
     m.content_scripts[0].matches.push('http://localhost/d2l/*');
     m.content_scripts[0].exclude_matches.push('http://localhost/d2l/api/*');
+    if (m.web_accessible_resources?.[0]?.matches) m.web_accessible_resources[0].matches.push('http://localhost/*');
   }
   fs.writeFileSync(file, JSON.stringify(m, null, 2));
   return out;

@@ -11,8 +11,9 @@ BSX.ed = (() => {
   const TTL = 5 * 60 * 1000;
   const cache = new Map();
 
-  function get(path) {
-    const hit = cache.get(path);
+  function get(path, region = 'us') {
+    const key = `${region || 'us'}:${path}`;
+    const hit = cache.get(key);
     if (hit && Date.now() - hit.at < TTL) return hit.promise;
     const promise = (async () => {
       if (!runtime || !runtime.sendMessage) throw new Error('Ed reading is not available here.');
@@ -21,20 +22,28 @@ BSX.ed = (() => {
       if (!res || res.error) throw new Error((res && res.error) || 'No answer from the extension.');
       return res.json;
     })();
-    cache.set(path, { at: Date.now(), promise });
-    promise.catch(() => cache.delete(path));
+    const entry = { at: Date.now(), promise };
+    cache.set(key, entry);
+    promise.catch(() => { if (cache.get(key) === entry) cache.delete(key); });
     return promise;
   }
 
   // Subject and number, e.g. "CS251" from "CS 251", "CS 25100" or "wl.202710.CS.25100.LE1".
+  const TERM_WORDS = new Set(['FA', 'FALL', 'SP', 'SPR', 'SU', 'SUM', 'WI', 'WIN', 'TERM', 'SEM', 'FY', 'AY', 'YR', 'SEC', 'CRN']);
   const subjectKey = (s) => {
-    const m = String(s || '').toUpperCase().match(/\b([A-Z]{2,5})[\s.]?(\d{3})(\d{2})?\b/);
-    return m ? m[1] + m[2] : null;
+    const str = String(s || '').toUpperCase();
+    for (const m of str.matchAll(/(?<![A-Z0-9])([A-Z]{2,5})[\s._-]?(\d{2,5})([A-Z])?(?![A-Z0-9])/g)) {
+      if (TERM_WORDS.has(m[1])) continue;
+      let num = m[2];
+      if (num.length === 5 && num.endsWith('00')) num = num.slice(0, 3);
+      return m[1] + num + (m[3] || '');
+    }
+    return null;
   };
 
   // The student's current Ed courses that have lessons.
-  async function courses() {
-    const user = await get('/api/user');
+  async function courses(region = 'us') {
+    const user = await get('/api/user', region);
     return (user.courses || [])
       .map((c) => c.course || c)
       .filter((c) => c && c.id != null && c.status !== 'archived')
@@ -96,9 +105,9 @@ BSX.ed = (() => {
   // Work from Ed for the given Brightspace courses. state: ok | no_token | bad_token | no_permission
   async function forCourses(bsCourses, { map = {}, region = 'us' } = {}) {
     try {
-      const eds = (await courses()).filter((c) => c.lessons);
+      const eds = (await courses(region)).filter((c) => c.lessons);
       const pairs = eds.map((e) => [e, brightspaceFor(e, bsCourses, map)]).filter(([, b]) => b);
-      const lists = await Promise.all(pairs.map(([e, b]) => get(`/api/courses/${e.id}/lessons`).then((j) => lessonItems(e, j, b, region)).catch(() => [])));
+      const lists = await Promise.all(pairs.map(([e, b]) => get(`/api/courses/${e.id}/lessons`, region).then((j) => lessonItems(e, j, b, region)).catch(() => [])));
       return { state: 'ok', items: lists.flat(), courses: eds };
     } catch (e) {
       if (e && e.code) return { state: e.code === 'permission' ? 'no_permission' : e.code, items: [], courses: [] };
@@ -111,9 +120,9 @@ BSX.ed = (() => {
   // id, type, title, document (plain text), created_at, is_seen, is_pinned (per the edapi project).
   async function announcements(bsCourses, { map = {}, region = 'us' } = {}) {
     try {
-      const eds = await courses();
+      const eds = await courses(region);
       const pairs = eds.map((e) => [e, brightspaceFor(e, bsCourses, map)]).filter(([, b]) => b);
-      const lists = await Promise.all(pairs.map(([e, b]) => get(`/api/courses/${e.id}/threads?limit=50&offset=0&sort=new`).then((j) => (j.threads || [])
+      const lists = await Promise.all(pairs.map(([e, b]) => get(`/api/courses/${e.id}/threads?limit=50&offset=0&sort=new`, region).then((j) => (j.threads || [])
         .filter((t) => t && t.type === 'announcement' && !t.deleted_at)
         .map((t) => ({
           source: 'Ed',
@@ -145,14 +154,14 @@ BSX.ed = (() => {
     }
     return typeof v;
   }
-  async function report() {
+  async function report(region = 'us') {
     const out = { generatedAt: new Date().toISOString(), user: null, lessons: null, notes: [] };
     try {
-      const user = await get('/api/user');
+      const user = await get('/api/user', region);
       out.user = shape(user);
       const first = (user.courses || []).map((c) => c.course || c).find((c) => c && c.id != null && c.status !== 'archived');
       if (first) {
-        const lessons = await get(`/api/courses/${first.id}/lessons`);
+        const lessons = await get(`/api/courses/${first.id}/lessons`, region);
         out.lessons = shape(lessons);
         const list = Array.isArray(lessons) ? lessons : lessons.lessons || [];
         // Which status words appear, so completion can be read correctly (words only, no titles).
@@ -162,15 +171,15 @@ BSX.ed = (() => {
         // challenge in them), and that challenge's submissions. Shapes only, never values.
         const done = list.find((l) => /completed|attempted/i.test(String(l.status || ''))) || list.find((l) => l.submitted_at);
         if (done) {
-          const detail = await get(`/api/lessons/${done.id}?view=1`).catch((e) => ({ error: e.code || e.message }));
+          const detail = await get(`/api/lessons/${done.id}?view=1`, region).catch((e) => ({ error: e.code || e.message }));
           out.lessonDetail = shape(detail);
           const slides = detail?.lesson?.slides || detail?.slides || [];
           out.slideTypeValues = [...new Set(slides.map((s) => String(s.type ?? '')).filter(Boolean))];
           const challenge = slides.find((s) => s.challenge_id != null);
-          if (challenge) out.challengeSubmissions = shape(await get(`/api/challenges/${challenge.challenge_id}/submissions`).catch((e) => ({ error: e.code || e.message })));
+          if (challenge) out.challengeSubmissions = shape(await get(`/api/challenges/${challenge.challenge_id}/submissions`, region).catch((e) => ({ error: e.code || e.message })));
           else out.notes.push('No slide with a challenge_id in the first done lesson.');
         } else out.notes.push('No completed or attempted lesson found to inspect.');
-        const threads = await get(`/api/courses/${first.id}/threads?limit=50&offset=0&sort=new`).catch((e) => ({ error: e.code || e.message }));
+        const threads = await get(`/api/courses/${first.id}/threads?limit=50&offset=0&sort=new`, region).catch((e) => ({ error: e.code || e.message }));
         out.threads = shape(threads);
         out.threadTypeValues = [...new Set((threads.threads || []).map((t) => String(t.type ?? '')).filter(Boolean))];
       } else out.notes.push('No current course found.');

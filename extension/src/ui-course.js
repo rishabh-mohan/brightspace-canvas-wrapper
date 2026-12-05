@@ -56,7 +56,9 @@
     const pinned = pinsOf(courseId).includes(i.id);
     return ui.menu(`More for ${i.title}`, [{ label: pinned ? 'Unpin' : 'Pin', onclick: () => setPinned(courseId, i.id, !pinned) }]);
   };
-  const whatIf = { on: false, courseId: null, overrides: new Map() };
+  const whatIf = { on: false, courseId: null, overrides: new Map(), allItems: undefined, addedGroups: [], addedItems: [], nextId: 1 };
+  let wiFocus = null;
+  const hasEdToken = () => Boolean(settings.ed?.hasToken || settings.ed?.token);
 
   // ---- course navigation -----------------------------------------------------
   function courseNav(course, current) {
@@ -103,13 +105,17 @@
   // ---- modules ---------------------------------------------------------------
   // `work` is the course's assignment list. A module item that is an assignment, quiz or
   // discussion with the same name opens the wrapper's page for it, with its due date.
-  function moduleList(courseId, list, work) {
+  function workMatcher(work) {
     const byName = new Map();
     for (const a of work) {
       const k = `${a.kind}:${a.name.trim().toLowerCase()}`;
       byName.set(k, byName.has(k) ? null : a); // an ambiguous name matches nothing
     }
-    const match = (i) => byName.get(`${i.type.toLowerCase()}:${i.title.trim().toLowerCase()}`) || null;
+    return (i) => byName.get(`${i.type.toLowerCase()}:${i.title.trim().toLowerCase()}`) || null;
+  }
+
+  function moduleList(courseId, list, work) {
+    const match = workMatcher(work);
     // Sub-modules are placed inside their parent, so collapsing a module hides everything under it.
     const roots = [];
     const stack = [];
@@ -243,12 +249,17 @@
   // One module item shown inside the wrapper: a file in a viewer, an external tool in a
   // frame, or a link. Each keeps a button to the original, in case the frame stays blank.
   async function moduleItem(course, r) {
-    const list = await courseModules(course, { withPinned: false }); // Previous/Next follow the course's own order
+    const [list, work] = await Promise.all([courseModules(course, { withPinned: false }), data.assignments(course.id).catch(() => [])]); // Previous/Next follow the course's own order
+    const match = workMatcher(work);
     const flat = list.flatMap((m) => m.items.map((i) => ({ ...i, module: m.name })));
     const at = flat.findIndex((i) => i.id === r.itemId);
     if (at < 0) return notFound('item', course.id, 'modules');
     const i = flat[at];
-    const step = (j, label, icon, after) => (flat[j] ? h('a', { class: 'btn', href: VIEWABLE.has(flat[j].type) ? courseHref(course.id, 'modules', flat[j].id) : flat[j].html_url, title: flat[j].title }, after ? null : ic(icon, 14), label, after ? ic(icon, 14) : null) : h('span'));
+    const stepHref = (x) => {
+      const a = match(x);
+      return a ? itemHref(course.id, a) : VIEWABLE.has(x.type) ? courseHref(course.id, 'modules', x.id) : x.html_url;
+    };
+    const step = (j, label, icon, after) => (flat[j] ? h('a', { class: 'btn', href: stepHref(flat[j]), title: flat[j].title }, after ? null : ic(icon, 14), label, after ? ic(icon, 14) : null) : h('span'));
     const frame = (src, title) => h('iframe', { class: 'viewer', src, title, loading: 'lazy', referrerpolicy: 'same-origin' });
 
     let view;
@@ -259,20 +270,34 @@
       open = [];
     } else if (i.type === 'Course home') {
       view = frame(i.url, `${nameOf(course)} homepage`);
-      open = [h('a', { class: 'btn', href: `${i.html_url}#brightspace` }, 'Open in Brightspace ', ic('external', 14))];
+      const rawHome = i.html_url.includes('#brightspace') ? i.html_url : `${i.html_url}#brightspace`;
+      open = [h('a', { class: 'btn', href: rawHome }, 'Open in Brightspace ', ic('external', 14))];
     } else if (i.type === 'File') {
       view = frame(i.file_url, i.title);
-      open = [h('a', { class: 'btn', href: i.file_url.replace('?stream=true', ''), title: 'Save a copy' }, 'Download'), h('a', { class: 'btn', href: i.html_url }, 'Open in Brightspace ', ic('external', 14))];
+      open = [h('a', { class: 'btn', href: i.file_url.replace('?stream=true', ''), download: true, title: 'Save a copy' }, 'Download'), h('a', { class: 'btn', href: i.html_url }, 'Open in Brightspace ', ic('external', 14))];
     } else if (i.type === 'External tool') {
-      const launch = ui.safeHref(i.url) || i.html_url;
-      view = [h('div', { class: 'banner' }, 'This tool is shown inside the page. If it stays blank, the tool does not allow that: use the button to open it in a new tab.'), frame(launch, i.title)];
-      open = [h('a', { class: 'btn primary', href: launch, target: '_blank', rel: 'noopener' }, 'Open in a new tab ', ic('external', 14))];
+      const inside = ui.safeHref(i.url);
+      const web = !inside ? ui.webHref(i.url) : null;
+      const fallback = ui.safeHref(i.html_url);
+      const launch = inside || fallback;
+      if (launch) {
+        view = [h('div', { class: 'banner' }, 'This tool is shown inside the page. If it stays blank, the tool does not allow that: use the button to open it in a new tab.'), frame(launch, i.title)];
+        open = [h('a', { class: 'btn primary', href: web || launch, target: '_blank', rel: 'noopener noreferrer' }, 'Open in a new tab ', ic('external', 14))];
+      } else if (web) {
+        view = h('div', { class: 'linkcard' }, ic('external', 28), h('div', null, h('div', { class: 't' }, i.title), h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' }, web)),
+          h('a', { class: 'btn primary', href: web, target: '_blank', rel: 'noopener noreferrer' }, 'Open in a new tab ', ic('external', 14)));
+        open = [h('a', { class: 'btn primary', href: web, target: '_blank', rel: 'noopener noreferrer' }, 'Open in a new tab ', ic('external', 14))];
+      } else {
+        view = ui.empty('This external tool has no valid launch address.');
+        open = [];
+      }
     } else {
       const inside = ui.safeHref(i.url);
-      const outside = !inside && /^https?:\/\//i.test(i.url) ? i.url : null;
+      const outside = !inside ? ui.webHref(i.url) : null;
+      const bsLink = ui.safeHref(i.html_url);
       view = h('div', { class: 'linkcard' }, ic('link', 28), h('div', null, h('div', { class: 't' }, i.title), h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' }, outside || 'A page in Brightspace')),
-        outside ? h('a', { class: 'btn primary', href: outside, target: '_blank', rel: 'noopener noreferrer' }, 'Open link ', ic('external', 14)) : h('a', { class: 'btn primary', href: inside || i.html_url }, 'Open in Brightspace'));
-      open = [h('a', { class: 'btn', href: i.html_url }, 'Open in Brightspace ', ic('external', 14))];
+        outside ? h('a', { class: 'btn primary', href: outside, target: '_blank', rel: 'noopener noreferrer' }, 'Open link ', ic('external', 14)) : (inside || bsLink) ? h('a', { class: 'btn primary', href: inside || bsLink }, 'Open in Brightspace') : null);
+      open = bsLink ? [h('a', { class: 'btn', href: bsLink }, 'Open in Brightspace ', ic('external', 14))] : [];
     }
     return {
       crumb: i.title,
@@ -323,7 +348,7 @@
     }
     // Ed announcements for this course, when the Ed reader is on; they open on Ed.
     const fromEd = ui.lazy(ui.outsideAnnouncements([course]), (eds) => eds.length
-      ? [h('h2', { class: 'sect' }, 'From Ed Discussion'), h('div', { class: 'rows' }, eds.map((a) => h('a', { class: 'arow', href: a.html_url, target: '_blank', rel: 'noopener noreferrer' },
+      ? [h('h2', { class: 'sect' }, 'From Ed Discussion'), h('div', { class: 'rows' }, eds.map((a) => h('a', { class: 'arow', href: ui.webHref(a.html_url) || '#/', target: '_blank', rel: 'noopener noreferrer' },
           h('span', { class: 'avatar sm' }, ic('announcement', 18)),
           h('div', { class: 'imid' }, h('div', { class: 't' }, a.title, ' ', ic('external', 12), a.pinned ? ui.tag('pinned') : null, a.unread ? h('span', { class: 'newdot inline', title: 'Unread on Ed' }) : null), h('div', { class: 'muted small' }, ui.clip(a.message, 200))),
           h('div', { class: 'muted small nowrap' }, a.posted_at ? `Posted on ${when(a.posted_at)}` : ''))))]
@@ -426,7 +451,7 @@
         if (!buckets.has(name)) buckets.set(name, []);
         buckets.get(name).push(a);
       }
-      boxes = [...buckets.entries()].map(([name, items]) => groupBox(name, items.sort((a, b) => (a.due_at && b.due_at ? byDue(a, b) : a.due_at ? -1 : 1)).map(make)));
+      boxes = [...buckets.entries()].map(([name, items]) => groupBox(name, items.sort((a, b) => (a.due_at && b.due_at ? byDue(a, b) : a.due_at ? -1 : b.due_at ? 1 : 0)).map(make)));
     } else {
       const label = kind ? KIND[kind].group : 'Assignments';
       boxes = [
@@ -492,11 +517,12 @@
     return ui.lazy(sources, ([g, kept]) => {
       const now = Date.now();
       const groups = [];
-      const ed = settings.ed?.on && settings.ed.token ? ui.edStatus() : null;
-      if (ed && (ed.state !== 'ok' || kept.some((i) => i.source === 'Ed'))) {
+      const ed = settings.ed?.on && hasEdToken() ? ui.edStatus() : null;
+      const edDated = kept.filter((i) => i.source === 'Ed' && i.due_at);
+      if (ed && (ed.state !== 'ok' || edDated.length)) {
         const note = edNote(ed.state);
         // Dated lessons only here; undated readings and slides are in the [Ed] module.
-        const rows = kept.filter((i) => i.source === 'Ed' && i.due_at).map((i) => h('div', { class: 'irow' },
+        const rows = edDated.map((i) => h('div', { class: 'irow' },
           h('span', { class: 'iic ok' }, ic('assignment', 22)),
           h('div', { class: 'imid' }, ui.itemLink(i), h('div', { class: 'muted small' }, i.due_at ? [h('b', null, 'Due'), ` ${when(i.due_at)}`] : 'No due date')),
           h('span', { class: `small nowrap ${i.submitted ? 'ok' : i.due_at && Date.parse(i.due_at) < now ? 'bad' : 'muted'}` }, i.status)));
@@ -533,14 +559,14 @@
         h('h2', { class: 'sect' }, 'Gradescope'),
         note ? h('p', { class: 'muted' }, note) : null,
         g.items.length
-          ? h('table', { class: 'grid' },
+          ? h('div', { class: 'tablewrap' }, h('table', { class: 'grid' },
               h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Due'), h('th', { class: 'num' }, 'Score'), h('th', { class: 'num' }, 'Out of'), h('th', { class: 'num' }, '%'))),
               h('tbody', null, g.items.map((i) => h('tr', null,
                 h('td', null, ui.itemLink(i), i.grade ? null : ui.tag(i.status)),
                 h('td', { class: 'muted small nowrap' }, i.due_at ? when(i.due_at) : ''),
                 h('td', { class: 'num' }, i.grade ? num(i.grade.score) : '–'),
                 h('td', { class: 'num' }, i.points_possible != null ? num(i.points_possible) : ''),
-                h('td', { class: 'num' }, i.grade ? pct(i.grade.score, i.grade.points_possible) : '')))))
+                h('td', { class: 'num' }, i.grade ? pct(i.grade.score, i.grade.points_possible) : ''))))))
           : null,
         g.state === 'ok' ? h('p', { class: 'muted small' }, 'Read from Gradescope. These scores are not part of the Brightspace total above unless your instructor also posts them there.') : null,
       ];
@@ -556,7 +582,10 @@
 
   const SUBMIT_KIND = { 0: 'a file upload', 1: 'a text entry', 2: 'on paper', 3: 'in person', 4: 'a file upload or text entry' };
   const fileItem = (f) => h('li', null, ic('file', 16), ' ', f.url ? h('a', { href: f.url, download: f.name, title: `Download ${f.name}` }, f.name) : f.name, f.size != null ? h('span', { class: 'muted small' }, ` ${ui.bytes(f.size)}`) : null);
-  const linkItem = (l) => (ui.safeHref(l.url) || /^https?:\/\//i.test(l.url) ? h('li', null, ic('link', 16), ' ', h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.name)) : null);
+  const linkItem = (l) => {
+    const href = ui.safeHref(l.url) || ui.webHref(l.url);
+    return href ? h('li', null, ic('link', 16), ' ', h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, l.name)) : null;
+  };
 
   // A rubric as Canvas shows it: one row per criterion, its ratings side by side, and
   // (once assessed) the chosen rating highlighted with the points and any comment.
@@ -582,11 +611,11 @@
     });
     const overall = result && result.level_id != null ? rubric.overall.find((l) => l.id === result.level_id) : null;
     return [
-      h('table', { class: 'rubric' },
+      h('div', { class: 'tablewrap' }, h('table', { class: 'rubric' },
         h('thead', null, h('tr', null, h('th', { colspan: rubric.points ? '3' : '2' }, rubric.name))),
         h('thead', null, h('tr', null, h('th', null, 'Criteria'), h('th', null, 'Ratings'), rubric.points ? h('th', { class: 'num' }, 'Pts') : null)),
         h('tbody', null, rows),
-        rubric.points ? h('tfoot', null, h('tr', null, h('th', { colspan: '2' }, overall ? `Overall: ${overall.name}` : ''), h('th', { class: 'num' }, result ? `Total: ${num(result.score ?? total)} / ${num(max)}` : `Total points: ${num(max)}`))) : null),
+        rubric.points ? h('tfoot', null, h('tr', null, h('th', { colspan: '2' }, overall ? `Overall: ${overall.name}` : ''), h('th', { class: 'num' }, result ? `Total: ${num(result.score ?? total)} / ${num(max)}` : `Total points: ${num(max)}`))) : null)),
       result && result.feedback ? h('p', { class: 'cfb' }, result.feedback) : null,
     ];
   }
@@ -597,7 +626,18 @@
     // Brightspace takes one file per submission. Where it keeps every submission (rule 2),
     // several files are sent one after another, each as its own submission.
     const several = a.submissions_rule === 2;
+    const allowedExt = a.allowed_extensions && a.allowed_extensions.length
+      ? new Set(a.allowed_extensions.map((x) => String(x).trim().toLowerCase().replace(/^\./, '')).filter(Boolean))
+      : null;
+    const isAllowed = (name) => {
+      const low = String(name || '').toLowerCase();
+      for (const ext of allowedExt) if (low.endsWith(`.${ext}`)) return true;
+      return false;
+    };
     const file = h('input', { type: 'file', class: 'txt', multiple: several ? true : null, 'aria-label': several ? 'Files to submit' : 'File to submit', accept: a.allowed_extensions ? a.allowed_extensions.map((x) => (x.startsWith('.') ? x : `.${x}`)).join(',') : null });
+    const uploaded = new Set();
+    const fileKey = (f) => `${f.name}:${f.size}:${f.lastModified}`;
+    file.addEventListener('change', () => uploaded.clear());
     const comment = h('textarea', { class: 'txt', rows: '3', 'aria-label': 'Comment' });
     const msg = h('div', { class: 'msg', role: 'status' });
     const go = h('button', { type: 'button', class: 'btn primary' }, 'Submit Assignment');
@@ -606,6 +646,7 @@
       h('label', null, several ? 'Files' : 'File', file),
       several ? h('div', { class: 'muted small' }, 'You can choose several files; each is handed in as its own submission.') : null,
       a.allowed_extensions ? h('div', { class: 'muted small' }, `Allowed: ${a.allowed_extensions.join(', ')}`) : null,
+      a.submission_type === 4 ? h('div', { class: 'muted small' }, 'To submit a text entry instead, ', h('a', { href: a.html_url }, 'use Brightspace’s page'), '.') : null,
       h('label', null, 'Comment (optional)', comment),
       a.submissions_rule === 3 && a.submitted ? h('div', { class: 'muted small' }, 'This replaces your earlier submission.') : null,
       a.submissions_rule === 4 ? h('div', { class: 'muted small' }, 'Only one submission is allowed for this assignment.') : null,
@@ -618,20 +659,30 @@
         msg.textContent = 'Choose a file first.';
         return;
       }
+      if (allowedExt && allowedExt.size) {
+        const bad = chosen.filter((f) => !isAllowed(f.name));
+        if (bad.length) {
+          msg.className = 'msg bad';
+          msg.textContent = `File type not allowed: ${bad.map((f) => f.name).join(', ')}. Allowed: ${a.allowed_extensions.join(', ')}.`;
+          return;
+        }
+      }
       go.disabled = true;
-      let sent = 0;
+      const pending = chosen.filter((f) => !uploaded.has(fileKey(f)));
+      let sent = chosen.length - pending.length;
       try {
-        let s = null;
-        for (const f of chosen) {
+        let s = { submitted: true };
+        for (const f of pending) {
           msg.className = 'msg';
           msg.textContent = chosen.length > 1 ? `Submitting ${f.name} (${sent + 1} of ${chosen.length})…` : `Submitting ${f.name}…`;
           s = await data.submit(course.id, a.source_id, f, sent ? '' : comment.value.trim());
+          uploaded.add(fileKey(f));
           sent++;
         }
         msg.className = 'msg ok';
         msg.textContent = s.submitted ? `Submitted ${chosen.map((f) => f.name).join(', ')}.` : 'Sent. Brightspace has not listed it yet; check again in a moment.';
         ui.flash(s.submitted ? `Submission successful: ${a.name}` : `Sent ${a.name}. Brightspace has not listed it yet.`, 'ok');
-        setTimeout(onDone, 600);
+        setTimeout(() => { if (box.isConnected) onDone(); }, 600);
       } catch (e) {
         go.disabled = false;
         msg.className = 'msg bad';
@@ -678,7 +729,7 @@
         orphanResults.length ? [h('h2', { class: 'sect' }, 'Rubric results'), orphanResults.map((x) => h('p', null, x.score != null ? `Score: ${num(x.score)}` : '', x.feedback ? h('div', { class: 'cfb' }, x.feedback) : null))] : null),
       side: [
         ui.sideSection('Submission', [statusLine, files.length ? h('ul', { class: 'filelist' }, files.map(fileItem)) : null]),
-        ui.lazy(ui.alsoOn(course, a), (list) => (list.length ? ui.sideSection('Also on', [list.map((x) => h('div', { class: 'todo' }, h('span', { class: 'todoic' }, ic('external', 18)), h('div', { class: 'tmid' }, h('a', { class: 't', href: x.html_url, target: '_blank', rel: 'noopener noreferrer' }, `${x.source}: ${x.name}`), h('div', { class: 'm' }, [x.status, x.auto ? 'matched automatically' : 'linked by you'].filter(Boolean).join(' · '))))), h('a', { class: 'sidelink small', href: '#/connections' }, 'Change matches')]) : null), ''),
+        ui.lazy(ui.alsoOn(course, a), (list) => (list.length ? ui.sideSection('Also on', [list.map((x) => h('div', { class: 'todo' }, h('span', { class: 'todoic' }, ic('external', 18)), h('div', { class: 'tmid' }, h('a', { class: 't', href: ui.webHref(x.html_url) || '#/', target: '_blank', rel: 'noopener noreferrer' }, `${x.source}: ${x.name}`), h('div', { class: 'm' }, [x.status, x.auto ? 'matched automatically' : 'linked by you'].filter(Boolean).join(' · '))))), h('a', { class: 'sidelink small', href: '#/connections' }, 'Change matches')]) : null), ''),
         gradePanel(a.grade || (fb && fb.score != null ? { score: fb.score, points_possible: a.points_possible, displayed: '', comment: '' } : null), a.points_possible),
         fb && (fb.comment_html || fb.comment || fb.files.length || fb.links.length)
           ? ui.sideSection('Feedback', [prose(fb.comment_html, fb.comment), fb.files.length || fb.links.length ? h('ul', { class: 'filelist' }, fb.files.map(fileItem), fb.links.map(linkItem)) : null])
@@ -702,13 +753,13 @@
     return {
       crumb: q.name,
       body: h('article', { class: 'detail' },
-        h('div', { class: 'dhead' }, h('h1', null, q.name), outButton(closed ? 'View in Brightspace' : 'Take the Quiz in Brightspace', q.html_url)),
+        h('div', { class: 'dhead' }, h('h1', null, q.name), outButton(closed || notOpen ? 'View in Brightspace' : 'Take the Quiz in Brightspace', q.html_url)),
         metaBar([
           ['Due', q.real_due_at ? when(q.real_due_at) : 'No due date'],
           ['Points', q.grade ? num(q.grade.points_possible) : null],
           ['Available', q.unlock_at || q.lock_at ? `${q.unlock_at ? when(q.unlock_at) : 'now'} – ${q.lock_at ? when(q.lock_at) : 'no end'}` : null],
           ['Time Limit', q.time_limit != null ? `${q.time_limit} Minutes` : 'None'],
-          ['Allowed Attempts', q.allowed_attempts != null ? String(q.allowed_attempts) : 'Unlimited'],
+          ['Allowed Attempts', allowed != null ? String(allowed) : 'Unlimited'],
         ]),
         notOpen ? h('div', { class: 'banner' }, ic('lock', 16), ` This quiz is locked until ${when(q.unlock_at)}.`) : closed ? h('div', { class: 'banner' }, ic('lock', 16), ` This quiz closed ${when(q.lock_at)}.`) : null,
         q.description_html || q.description ? [h('h2', { class: 'sect' }, 'Description'), prose(q.description_html, q.description)] : null,
@@ -723,7 +774,9 @@
   // Canvas's reply box: a message (and a subject for a new thread), posted to Brightspace
   // only when the student presses Post Reply.
   function replyBox(course, d, parent) {
-    const subject = h('input', { class: 'txt', type: 'text', 'aria-label': 'Subject', placeholder: 'Subject', value: parent ? `Re: ${parent.subject || d.name}` : '' });
+    const baseSubj = parent ? parent.subject || d.name : '';
+    const replySubj = baseSubj ? (/^re:\s*/i.test(baseSubj) ? baseSubj : `Re: ${baseSubj}`) : '';
+    const subject = h('input', { class: 'txt', type: 'text', 'aria-label': 'Subject', placeholder: 'Subject', value: replySubj });
     const message = h('textarea', { class: 'txt', rows: '5', 'aria-label': parent ? `Reply to ${parent.author}` : 'Reply', placeholder: 'Write a reply…' });
     const msg = h('div', { class: 'msg', role: 'status' });
     const go = h('button', { class: 'btn primary', type: 'button' }, 'Post Reply');
@@ -787,7 +840,7 @@
     return {
       crumb: d.name,
       body: h('article', { class: 'detail' },
-        h('div', { class: 'dhead' }, h('h1', null, d.name), d.locked ? ui.tag('locked') : null),
+        h('div', { class: 'dhead' }, h('h1', null, d.name), h('div', { class: 'row', style: 'align-items:center' }, d.locked ? ui.tag('locked') : null, d.html_url ? h('a', { class: 'btn', href: d.html_url }, 'Open in Brightspace ', ic('external', 14)) : null)),
         metaBar([['Forum', d.forum], ['Due', d.due_at ? when(d.due_at) : null], ['Points', d.points_possible != null ? num(d.points_possible) : null]]),
         prose(d.description_html, d.description),
         opener, slot,
@@ -799,7 +852,10 @@
   // ---- grades ------------------------------------------------------------------
   async function grades(course) {
     const id = course.id;
-    if (whatIf.courseId !== id) Object.assign(whatIf, { on: false, courseId: id, overrides: new Map(), allItems: undefined });
+    if (whatIf.courseId !== id) {
+      Object.assign(whatIf, { on: false, courseId: id, overrides: new Map(), allItems: undefined, addedGroups: [], addedItems: [], nextId: 1 });
+      wiFocus = null;
+    }
     const [g, work, courses] = await Promise.all([data.grades(id), data.assignments(id).catch(() => []), data.courses()]);
     // Switch between courses without leaving Grades, as Canvas's course menu does.
     const listed = ui.state.showAll ? courses : ui.focusCourses(courses);
@@ -811,7 +867,7 @@
     // Brightspace assignment): used in their place, scaled to the item's points, and tagged.
     // Waits at most a few seconds for the outside sites.
     const outside = new Map();
-    if (settings.gradescope || (settings.ed?.on && settings.ed.token)) {
+    if (settings.gradescope || (settings.ed?.on && hasEdToken())) {
       await Promise.race([ui.externalWork([course]).catch(() => []), new Promise((r) => setTimeout(r, 4000))]);
       const bag = ui.folded.get(id);
       for (const group of g.groups) {
@@ -834,7 +890,27 @@
     const anyExcluded = g.groups.some((x) => x.items.some((i) => i.excluded));
     g.count_excluded = Boolean(settings.countExcluded);
     if (g.count_excluded || base.size) g.estimate = data.estimate(g, base);
-    const inputs = () => new Map([...base, ...(whatIf.on ? whatIf.overrides : [])]);
+    const buildViewG = () => {
+      const next = whatIf.on && canEstimate && data.withWhatIf
+        ? data.withWhatIf(g, {
+            groups: whatIf.addedGroups.map((cg) => ({ ...cg, name: (cg.name || '').trim() || 'New category' })),
+            items: whatIf.addedItems,
+          })
+        : g;
+      next.count_excluded = g.count_excluded;
+      return next;
+    };
+    let curG = buildViewG();
+    const inputs = () => {
+      const m = new Map([...base, ...(whatIf.on ? whatIf.overrides : [])]);
+      if (whatIf.on) {
+        for (const it of whatIf.addedItems) {
+          if (it.score != null && Number.isFinite(it.score) && it.score >= 0) m.set(it.id, it.score);
+        }
+      }
+      return m;
+    };
+    const hasWhatIfChanges = () => whatIf.on && (whatIf.overrides.size > 0 || whatIf.addedGroups.length > 0 || whatIf.addedItems.length > 0);
     // In a course that counts an empty grade as 0, the total does too, unless the student
     // ticks "based only on graded assignments".
     // What-If always counts a blank grade as 0, so drop rules treat it like any other score.
@@ -844,8 +920,28 @@
     const totalTop = h('div', { class: 'totalbox top' });
     const blank = g.null_is_zero ? '0' : '–';
     const scoreText = (v, i) => (v && v.score != null ? num(v.score) : i && outside.has(i.id) ? num(outside.get(i.id).score) : blank);
+    const weightsHost = weighted ? h('div') : null;
+    function drawWeights() {
+      if (!weightsHost) return;
+      const named = curG.groups.filter((x) => x.name);
+      if (!named.some((x) => x.weight != null)) {
+        weightsHost.replaceChildren();
+        return;
+      }
+      weightsHost.replaceChildren(
+        ui.sideSection('Assignments are weighted by group',
+          h('table', { class: 'grid tight' },
+            h('thead', null, h('tr', null, h('th', null, 'Group'), h('th', { class: 'num' }, 'Weight'))),
+            h('tbody', null, named.map((x) => h('tr', null, h('td', null, x.name, x.custom ? ui.tag('What-If') : null), h('td', { class: 'num' }, x.weight != null ? `${num(x.weight)}%` : ''))))))
+      );
+    }
+    function refreshViewG() {
+      curG = buildViewG();
+      drawTotal();
+      drawWeights();
+    }
     function drawTotal() {
-      const hyp = (whatIf.on && whatIf.overrides.size) || allItems ? data.estimate(g, inputs(), { allItems }) : null;
+      const hyp = hasWhatIfChanges() || allItems ? data.estimate(curG, inputs(), { allItems }) : null;
       const pair = (t) => (points ? h('div', { class: 'muted small' }, `${num(t.score)} / ${num(t.points_possible)} points`) : null);
       let kids;
       if (hyp) {
@@ -870,22 +966,28 @@
     // Worked out again on every What-If change, since a new score can change what is dropped.
     const rowById = new Map();
     function markDropped() {
-      const { dropped, marked } = data.dropInfo(g, inputs(), { allItems });
+      const { dropped, marked } = data.dropInfo(curG, inputs(), { allItems });
       for (const [itemId, tr] of rowById) {
         const on = dropped.has(itemId);
         tr.classList.toggle('dropped', on);
         const tag = tr.querySelector('.droptag');
-        tag.hidden = !on;
-        tag.title = marked.has(itemId) ? 'Dropped by Brightspace' : 'Dropped by this group’s rule (worked out here)';
+        if (tag) {
+          tag.hidden = !on;
+          tag.title = marked.has(itemId) ? 'Dropped by Brightspace' : 'Dropped by this group’s rule (worked out here)';
+        }
       }
     }
 
-    // Category rows follow What-If: kept points and the category's grade as the total uses it.
+    // Category rows follow What-If and grading options: kept points and the category's grade as the total uses it.
     const groupCells = [];
     function drawGroups() {
-      const results = whatIf.on && canEstimate ? data.groupResults(g, inputs(), { allItems }) : null;
-      for (const { group, cells, actual } of groupCells) {
-        const r = results && results.get(group);
+      const results = canEstimate && (whatIf.on || allItems || g.count_excluded || base.size > 0)
+        ? data.groupResults(curG, inputs(), { allItems })
+        : null;
+      const byGroupId = new Map();
+      if (results) for (const [grp, res] of results) byGroupId.set(grp.id, res);
+      for (const { groupId, cells, actual } of groupCells) {
+        const r = byGroupId.get(groupId);
         const texts = r && r.computed ? [num(r.points), num(r.points_possible), pct(r.score, r.possible)] : actual;
         cells.forEach((c, n) => {
           c.textContent = texts[n];
@@ -894,40 +996,256 @@
       }
     }
 
+    const nextItemName = () => {
+      let n = whatIf.addedItems.length + 1;
+      const used = new Set(whatIf.addedItems.map((x) => x.name));
+      while (used.has(`What-If item ${n}`)) n++;
+      return `What-If item ${n}`;
+    };
+    const isManualGroup = (grp) => !grp.name || grp.weight == null || grp.distribution === 0 || (grp.distribution == null && grp.items.some((x) => x.distribution === 0));
+    const defaultPointsFor = (grp) => {
+      if (!grp || !grp.items.length) return 100;
+      const counts = new Map();
+      let best = 100;
+      let bestCount = 0;
+      for (const item of grp.items) {
+        const pp = item.value?.points_possible ?? item.points_possible;
+        if (!(pp > 0)) continue;
+        const c = (counts.get(pp) || 0) + 1;
+        counts.set(pp, c);
+        if (c >= bestCount) {
+          bestCount = c;
+          best = pp;
+        }
+      }
+      return best;
+    };
+    const addCategory = () => {
+      const sumW = curG.groups.reduce((s, grp) => s + (grp.name && grp.weight > 0 ? grp.weight : 0), 0);
+      const weight = weighted ? (Math.max(0, Math.round((100 - sumW) * 100) / 100) || 10) : null;
+      const cg = { id: `wi-g-${whatIf.nextId++}`, name: 'New category', weight, drop_lowest: 0, drop_highest: 0, distribution: 1 };
+      whatIf.addedGroups.push(cg);
+      whatIf.addedItems.push({ id: `wi-i-${whatIf.nextId++}`, groupId: cg.id, name: nextItemName(), score: 0, points_possible: 100, weight: null, bonus: false });
+      if ((settings.gradeSort || 'group') !== 'group') {
+        settings.gradeSort = 'group';
+        ui.saveSettings();
+      }
+      wiFocus = cg.id;
+      ui.render();
+    };
+    const addItemTo = (groupId) => {
+      const grp = curG.groups.find((x) => x.id === groupId) || null;
+      const manual = !grp || isManualGroup(grp);
+      const item = { id: `wi-i-${whatIf.nextId++}`, groupId, name: nextItemName(), score: 0, points_possible: defaultPointsFor(grp), weight: weighted && manual ? 10 : null, bonus: false };
+      whatIf.addedItems.push(item);
+      wiFocus = item.id;
+      ui.render();
+    };
+
+    const sortMode = settings.gradeSort || 'group';
     const rows = [];
     const flat = [];
-    for (const group of g.groups) {
-      if (group.name) {
+    for (const group of curG.groups) {
+      if (group.name || group.custom) {
         const v = group.value;
         const rule = data.dropRule(group);
-        const ruleSpan = rule ? h('span', { class: 'muted small', style: 'font-weight:400' }, ` · ${rule}`) : null;
         const cells = [h('td', { class: 'num' }, v ? num(v.score) : ''), h('td', { class: 'num' }, v ? num(v.points_possible) : ''), h('td', { class: 'num' }, v ? pct(v.score, v.points_possible) : '')];
-        groupCells.push({ group, cells, actual: cells.map((c) => c.textContent) });
-        rows.push(h('tr', { class: 'grouprow' }, h('td', { colspan: '2' }, group.name, ruleSpan), ...cells));
+        groupCells.push({ groupId: group.id, cells, actual: cells.map((c) => c.textContent) });
+        if (group.custom) {
+          const cg = whatIf.addedGroups.find((x) => x.id === group.id);
+          const ruleSpan = h('span', { class: 'muted small wi-rule' }, rule ? `· ${rule}` : '');
+          const nameIn = h('input', { class: 'wi-name', type: 'text', value: cg ? cg.name : group.name || '', 'data-wi-focus': group.id, 'aria-label': 'Category name', placeholder: 'Category name' });
+          nameIn.addEventListener('input', () => {
+            if (!cg) return;
+            cg.name = nameIn.value;
+            const live = curG.groups.find((x) => x.id === cg.id);
+            if (live) live.name = cg.name.trim() || 'New category';
+            drawWeights();
+          });
+          nameIn.addEventListener('blur', () => {
+            if (!cg || cg.name.trim()) return;
+            cg.name = 'New category';
+            nameIn.value = cg.name;
+            const live = curG.groups.find((x) => x.id === cg.id);
+            if (live) live.name = cg.name;
+            drawWeights();
+          });
+          let wtWrap = null;
+          if (weighted && cg) {
+            const wtIn = h('input', { class: 'wi wi-wt', type: 'number', min: '0', max: '100', step: 'any', value: cg.weight != null ? String(cg.weight) : '', 'aria-label': `Weight percent for ${cg.name || 'category'}` });
+            wtIn.addEventListener('input', () => {
+              const n = wtIn.value === '' ? null : Number(wtIn.value);
+              if (n == null) {
+                cg.weight = 0;
+                refreshViewG();
+              } else if (Number.isFinite(n) && n >= 0) {
+                cg.weight = n;
+                refreshViewG();
+              }
+            });
+            wtWrap = h('label', { class: 'wi-meta wi-desktop' }, 'Weight', wtIn, '%');
+          }
+          let dropWrap = null;
+          if (cg) {
+            const dropIn = h('input', { class: 'wi wi-drop', type: 'number', min: '0', step: '1', value: String(cg.drop_lowest || 0), title: 'Drop lowest N scores', 'aria-label': `Drop lowest scores for ${cg.name || 'category'}` });
+            dropIn.addEventListener('input', () => {
+              const n = dropIn.value === '' ? 0 : Number(dropIn.value);
+              if (!Number.isFinite(n) || n < 0) return;
+              cg.drop_lowest = Math.floor(n);
+              const nextRule = data.dropRule(cg);
+              ruleSpan.textContent = nextRule ? `· ${nextRule}` : '';
+              refreshViewG();
+            });
+            dropWrap = h('label', { class: 'wi-meta wi-desktop', title: 'Drop lowest N scores' }, 'Drop lowest', dropIn);
+          }
+          const rmBtn = h('button', {
+            type: 'button',
+            class: 'iconbtn xs wi-rm',
+            title: 'Remove category',
+            'aria-label': `Remove category ${cg?.name || ''}`,
+            onclick: () => {
+              whatIf.addedGroups = whatIf.addedGroups.filter((x) => x.id !== group.id);
+              whatIf.addedItems = whatIf.addedItems.filter((x) => x.groupId !== group.id);
+              ui.render();
+            },
+          }, ic('close', 14));
+          rows.push(h('tr', { class: 'grouprow wi-custom' },
+            h('td', { colspan: '2' }, h('div', { class: 'wi-ghead' }, nameIn, ui.tag('What-If'), ruleSpan, wtWrap, dropWrap, h('button', { type: 'button', class: 'btn wi-addbtn wi-desktop', onclick: () => addItemTo(group.id) }, '+ Add item'), rmBtn)),
+            ...cells));
+        } else {
+          const ruleSpan = rule ? h('span', { class: 'muted small wi-rule' }, ` · ${rule}`) : null;
+          const headCell = whatIf.on && canEstimate
+            ? h('div', { class: 'wi-ghead' }, h('span', null, group.name, ruleSpan), h('button', { type: 'button', class: 'btn wi-addbtn wi-desktop', onclick: () => addItemTo(group.id) }, '+ Add item'))
+            : [group.name, ruleSpan];
+          rows.push(h('tr', { class: 'grouprow' }, h('td', { colspan: '2' }, headCell), ...cells));
+        }
       }
       for (const i of group.items) {
+        if (i.custom) {
+          const it = whatIf.addedItems.find((x) => x.id === i.id);
+          const fmtCustomPct = () => {
+            const s = it ? it.score : null;
+            const pp = it ? it.points_possible : i.points_possible;
+            if (!(pp > 0)) return '';
+            if (s != null && Number.isFinite(s) && s >= 0) return pct(s, pp);
+            return !it?.bonus && allItems ? '0%' : '';
+          };
+          const pctCell = h('td', { class: 'num' }, fmtCustomPct());
+          const nameIn = h('input', { class: 'wi-name', type: 'text', value: it ? it.name : i.name, 'data-wi-focus': i.id, 'aria-label': 'What-If item name', placeholder: 'Item name' });
+          nameIn.addEventListener('input', () => { if (it) it.name = nameIn.value; });
+          const bonusIn = h('input', { type: 'checkbox', checked: Boolean(it?.bonus) });
+          bonusIn.addEventListener('change', () => {
+            if (!it) return;
+            it.bonus = bonusIn.checked;
+            pctCell.textContent = fmtCustomPct();
+            refreshViewG();
+          });
+          let itemWtWrap = null;
+          if (weighted && it && (!group.name || it.groupId === 0 || isManualGroup(group) || i.distribution === 0)) {
+            const iwtIn = h('input', { class: 'wi wi-wt', type: 'number', min: '0', max: '100', step: 'any', value: it.weight != null ? String(it.weight) : '', 'aria-label': `Weight percent for ${it.name || 'item'}` });
+            iwtIn.addEventListener('input', () => {
+              const n = iwtIn.value === '' ? null : Number(iwtIn.value);
+              if (n == null) {
+                it.weight = 0;
+                refreshViewG();
+              } else if (Number.isFinite(n) && n >= 0) {
+                it.weight = n;
+                refreshViewG();
+              }
+            });
+            itemWtWrap = h('label', { class: 'wi-meta wi-desktop' }, 'Weight', iwtIn, '%');
+          }
+          const scoreIn = h('input', { class: 'wi changed', type: 'number', min: '0', step: 'any', value: it && it.score != null ? String(it.score) : '', 'aria-label': `What-If score for ${it?.name || i.name}` });
+          scoreIn.addEventListener('input', () => {
+            if (!it) return;
+            const typed = scoreIn.value === '' ? null : Number(scoreIn.value);
+            const valid = typed != null && Number.isFinite(typed) && typed >= 0;
+            it.score = valid ? typed : null;
+            pctCell.textContent = fmtCustomPct();
+            curG = buildViewG();
+            drawTotal();
+          });
+          const outOfIn = h('input', { class: 'wi wi-outof', type: 'number', min: '0.01', step: 'any', value: it && it.points_possible != null ? String(it.points_possible) : '', 'aria-label': `Points possible for ${it?.name || i.name}` });
+          outOfIn.addEventListener('input', () => {
+            if (!it) return;
+            const typed = outOfIn.value === '' ? null : Number(outOfIn.value);
+            if (typed != null && Number.isFinite(typed) && typed > 0) {
+              it.points_possible = typed;
+              pctCell.textContent = fmtCustomPct();
+              refreshViewG();
+            }
+          });
+          const rmBtn = h('button', {
+            type: 'button',
+            class: 'iconbtn xs wi-rm',
+            title: 'Remove item',
+            'aria-label': `Remove ${it?.name || i.name}`,
+            onclick: () => {
+              whatIf.addedItems = whatIf.addedItems.filter((x) => x.id !== i.id);
+              ui.render();
+            },
+          }, ic('close', 14));
+          const dueLabel = sortMode !== 'group' && group.name ? `Hypothetical · ${group.name}` : 'Hypothetical';
+          const tr = h('tr', { class: 'wi-custom' },
+            h('td', null, h('div', { class: 'wi-ihead' }, nameIn, ui.tag('What-If'), h('label', { class: 'wi-bonus' }, bonusIn, ' Bonus'), itemWtWrap, h('span', { class: 'droptag', hidden: true, title: 'Left out by this group’s drop rule' }, ui.tag('dropped')), rmBtn)),
+            h('td', { class: 'muted small nowrap' }, dueLabel),
+            h('td', { class: 'num' }, scoreIn),
+            h('td', { class: 'num' }, outOfIn),
+            pctCell);
+          flat.push({ i, a: null, el: tr });
+          rows.push(tr);
+          rowById.set(i.id, tr);
+          continue;
+        }
         const v = i.value;
         const a = byItem.get(String(i.id));
         const possible = v ? v.points_possible : i.points_possible;
-        const pctCell = h('td', { class: 'num' }, v && v.score != null ? pct(v.score, v.points_possible) : outside.has(i.id) && possible > 0 ? pct(outside.get(i.id).score, possible) : (g.null_is_zero || (whatIf.on && data.estimable(g, i))) && possible > 0 ? '0%' : '');
+        const baseScore = v && v.score != null ? v.score : outside.has(i.id) ? outside.get(i.id).score : null;
+        const baseVal = v && v.score != null ? v.score : outside.has(i.id) ? +outside.get(i.id).score.toFixed(2) : null;
+        const canWi = whatIf.on && data.estimable(curG, i);
+        const hasOv = canWi && whatIf.overrides.has(i.id);
+        const ov = hasOv ? whatIf.overrides.get(i.id) : null;
+        const restorePct = () => (baseScore != null && possible > 0 ? pct(baseScore, possible) : allItems && possible > 0 ? '0%' : '');
+        const pctCell = h('td', { class: 'num' }, hasOv ? pct(ov, possible) : baseScore != null && possible > 0 ? pct(baseScore, possible) : (allItems || (!canEstimate && g.null_is_zero) || canWi) && possible > 0 ? '0%' : '');
         let scoreCell;
-        if (whatIf.on && data.estimable(g, i)) {
-          const input = h('input', { class: 'wi', type: 'number', min: '0', step: 'any', value: v && v.score != null ? String(v.score) : outside.has(i.id) ? String(+outside.get(i.id).score.toFixed(2)) : '0', 'aria-label': `What-If score for ${i.name}` });
+        if (canWi) {
+          const input = h('input', { class: hasOv ? 'wi changed' : 'wi', type: 'number', min: '0', step: 'any', value: hasOv ? String(ov) : v && v.score != null ? String(v.score) : outside.has(i.id) ? String(+outside.get(i.id).score.toFixed(2)) : '0', 'aria-label': `What-If score for ${i.name}` });
           input.addEventListener('input', () => {
             const typed = input.value === '' ? null : Number(input.value);
-            const valid = typed != null && Number.isFinite(typed);
-            const changed = valid && typed !== (v ? v.score : null);
+            const valid = typed != null && Number.isFinite(typed) && typed >= 0;
+            const changed = valid && typed !== baseVal;
             if (changed) whatIf.overrides.set(i.id, typed);
             else whatIf.overrides.delete(i.id);
             input.classList.toggle('changed', changed);
-            pctCell.textContent = valid ? pct(typed, possible) : '';
+            pctCell.textContent = valid ? pct(typed, possible) : restorePct();
             drawTotal();
           });
           scoreCell = h('td', { class: 'num' }, input);
         } else if (whatIf.on) {
           // Locked in What-If: say why, so it is not a mystery.
-          const why = data.whyNot(g, i) || 'Cannot be changed here';
-          scoreCell = h('td', { class: 'num' }, h('span', { class: 'wilock', title: why, 'aria-label': `${why}. Score: ${scoreText(v, i)}` }, ic('lock', 13), ' ', scoreText(v, i)));
+          const why = data.whyNot(curG, i) || 'Cannot be changed here';
+          let lastHint = 0;
+          const showWhy = () => {
+            const now = Date.now();
+            if (now - lastHint < 300) return;
+            lastHint = now;
+            ui.flash(why);
+          };
+          scoreCell = h('td', { class: 'num' }, h('span', {
+            class: 'wilock',
+            tabindex: '0',
+            role: 'button',
+            title: why,
+            'aria-label': `${why}. Score: ${scoreText(v, i)}`,
+            onclick: showWhy,
+            onfocus: showWhy,
+            onkeydown: (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                showWhy();
+              }
+            },
+          }, ic('lock', 13), ' ', scoreText(v, i)));
         } else {
           const ungraded = !v || v.score == null;
           scoreCell = h('td', { class: 'num' }, h('span', { title: ungraded ? (g.null_is_zero ? 'Not graded yet; this course counts it as 0' : 'Not graded yet') : v.displayed || null }, scoreText(v, i)));
@@ -943,43 +1261,67 @@
       }
     }
     drawTotal();
+    drawWeights();
     // Arrange by group (with subtotals), or as one flat list by due date or title.
     const dueOf = (x) => (x.a && x.a.due_at ? Date.parse(x.a.due_at) : Infinity);
-    const ordered = settings.gradeSort === 'due' ? flat.sort((x, y) => dueOf(x) - dueOf(y)).map((x) => x.el)
-      : settings.gradeSort === 'title' ? flat.sort((x, y) => x.i.name.localeCompare(y.i.name, undefined, { numeric: true })).map((x) => x.el)
+    const ordered = sortMode === 'due' ? flat.sort((x, y) => dueOf(x) - dueOf(y)).map((x) => x.el)
+      : sortMode === 'title' ? flat.sort((x, y) => (x.i.name || '').localeCompare(y.i.name || '', undefined, { numeric: true })).map((x) => x.el)
       : rows;
-    const arrange = h('select', { class: 'txt pick', 'aria-label': 'Arrange by' }, [['group', 'Arrange by Assignment Group'], ['due', 'Arrange by Due Date'], ['title', 'Arrange by Title']].map(([k, label]) => h('option', { value: k, selected: (settings.gradeSort || 'group') === k }, label)));
+    const arrange = h('select', { class: 'txt pick', 'aria-label': 'Arrange by' }, [['group', 'Arrange by Assignment Group'], ['due', 'Arrange by Due Date'], ['title', 'Arrange by Title']].map(([k, label]) => h('option', { value: k, selected: sortMode === k }, label)));
     arrange.addEventListener('change', () => {
       settings.gradeSort = arrange.value;
       ui.saveSettings();
       ui.render();
     });
     const table = rows.length
-      ? h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Due'), h('th', { class: 'num' }, 'Score'), h('th', { class: 'num' }, 'Out of'), h('th', { class: 'num' }, '%'))), h('tbody', null, ordered))
-      : ui.empty('No grade items in this course.');
+      ? h('div', { class: 'tablewrap' }, h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Due'), h('th', { class: 'num' }, 'Score'), h('th', { class: 'num' }, 'Out of'), h('th', { class: 'num' }, '%'))), h('tbody', null, ordered)))
+      : ui.empty(whatIf.on && canEstimate ? 'No grade items yet. Use + Add category or + Add item above to build a What-If plan.' : 'No grade items in this course.');
+    if (wiFocus) {
+      const targetId = wiFocus;
+      wiFocus = null;
+      setTimeout(() => {
+        const el = table.querySelector(`[data-wi-focus="${targetId}"]`);
+        if (el && el.isConnected) {
+          el.focus();
+          el.select();
+        }
+      }, 0);
+    }
 
-    const weights = weighted && g.groups.some((x) => x.name && x.weight != null)
-      ? ui.sideSection('Assignments are weighted by group', h('table', { class: 'grid tight' }, h('thead', null, h('tr', null, h('th', null, 'Group'), h('th', { class: 'num' }, 'Weight'))), h('tbody', null, g.groups.filter((x) => x.name).map((x) => h('tr', null, h('td', null, x.name), h('td', { class: 'num' }, x.weight != null ? `${num(x.weight)}%` : ''))))))
-      : null;
     return {
       body: [
         h('div', { class: 'dhead' }, h('h1', null, 'Grades'), h('div', { class: 'row' }, arrange, picker)),
         totalTop,
-        whatIf.on ? h('div', { class: 'banner' }, weighted ? 'What-If scores: type a score to see the effect. In a weighted gradebook only graded items can be changed.' : 'What-If scores: type a score to see the effect, including for work that is not graded yet.') : null,
+        whatIf.on && canEstimate
+          ? h('div', { class: 'banner' },
+              h('div', null, 'What-If scores: edit scores to see the effect. On desktop, add custom items or categories too.'),
+              h('div', { class: 'wi-bar wi-desktop' },
+                h('button', { type: 'button', class: 'btn wi-addbtn', onclick: addCategory }, '+ Add category'),
+                h('button', { type: 'button', class: 'btn wi-addbtn', onclick: () => addItemTo(0) }, '+ Add item')))
+          : null,
         table,
         gradescopeTable(course),
         h('p', { class: 'small' }, h('a', { href: bs.grades(id) }, 'Open Grades in Brightspace')),
       ],
       side: [
         totalBox,
-        canEstimate ? ui.button(whatIf.on ? 'Revert to Actual Scores' : 'Show What-If Scores', () => { whatIf.on = !whatIf.on; whatIf.overrides = new Map(); ui.render(); }, 'wide') : null,
+        canEstimate ? ui.button(whatIf.on ? 'Revert to Actual Scores' : 'Show What-If Scores', () => {
+          whatIf.on = !whatIf.on;
+          whatIf.overrides = new Map();
+          if (!whatIf.on) {
+            whatIf.addedGroups = [];
+            whatIf.addedItems = [];
+            wiFocus = null;
+          }
+          ui.render();
+        }, 'wide') : null,
         canEstimate
           ? h('label', { class: 'calrow', style: anyExcluded ? null : 'margin-bottom:22px' }, h('input', { type: 'checkbox', checked: !allItems, disabled: whatIf.on, title: whatIf.on ? 'What-If counts blank grades as 0' : null, onchange: (ev) => { whatIf.allItems = !ev.target.checked; ui.render(); } }), 'Calculate based only on graded assignments')
           : null,
         canEstimate && anyExcluded
           ? h('label', { class: 'calrow', style: 'margin-bottom:22px', title: 'Brightspace leaves these out of its own total; some courses count them anyway' }, h('input', { type: 'checkbox', checked: g.count_excluded, onchange: (ev) => { settings.countExcluded = ev.target.checked; ui.saveSettings(); ui.render(); } }), 'Count items marked “not counted”')
           : null,
-        weights,
+        weightsHost,
         ui.lazy(data.externalTools(id), (tools) => tools.length ? ui.sideSection('Graded elsewhere', [h('p', { class: 'muted small' }, 'Some work in this course is graded in an external tool and may not appear here.'), tools.map((t) => h('a', { class: 'sidelink', href: courseHref(id, 'modules', t.id) }, t.title, ' ', ic('external', 13)))]) : null, ''),
       ],
     };
@@ -994,7 +1336,7 @@
     return {
       body: [
         h('div', { class: 'toolbar' }, ui.filterBox('Search people', rows, (n) => (count.textContent = `${n} of ${list.length} people`)), count),
-        h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Role'))), h('tbody', null, rows.map((x) => x[0]))),
+        h('div', { class: 'tablewrap' }, h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Role'))), h('tbody', null, rows.map((x) => x[0])))),
       ],
     };
   }
@@ -1006,7 +1348,7 @@
     return {
       body: [
         h('div', { class: 'toolbar' }, ui.filterBox('Search files', rows)),
-        h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Module'), h('th', null, 'Date Modified'))), h('tbody', null, rows.map((x) => x[0]))),
+        h('div', { class: 'tablewrap' }, h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Name'), h('th', null, 'Module'), h('th', null, 'Date Modified'))), h('tbody', null, rows.map((x) => x[0])))),
       ],
     };
   }
@@ -1016,18 +1358,33 @@
     const docs = fileList.filter((f) => /syllabus|schedule/i.test(f.title));
     const dated = work.filter((a) => a.due_at).sort((a, b) => Date.parse(a.due_at) - Date.parse(b.due_at));
     const launch = tool ? ui.safeHref(tool.url) : null;
+    const extLaunch = !launch && tool ? ui.webHref(tool.url) : null;
+    const toolHref = launch || extLaunch;
     const overview = s && (s.html || s.text) ? prose(s.html, s.text) : null;
+    const attachHref = s && s.has_attachment && s.attachment_url ? (ui.safeHref(s.attachment_url) || ui.webHref(s.attachment_url)) : null;
+    const hasContent = Boolean(toolHref || overview || attachHref);
     return {
       body: [
-        h('div', { class: 'dhead' }, h('h1', null, 'Course Syllabus'), launch ? h('a', { class: 'btn', href: launch, target: '_blank', rel: 'noopener' }, 'Open in a new tab ', ic('external', 14)) : null),
-        // The school's syllabus tool (Simple Syllabus at Purdue), shown in place.
-        launch ? h('iframe', { class: 'viewer', src: launch, title: tool.title || 'Syllabus', referrerpolicy: 'same-origin' }) : null,
-        overview ? [launch ? h('h2', { class: 'sect' }, 'Course overview') : null, overview] : launch ? null : h('p', { class: 'muted' }, 'This course has no syllabus tool or overview text in Brightspace.'),
+        h('div', { class: 'dhead' }, h('h1', null, 'Course Syllabus'), toolHref ? h('a', { class: 'btn', href: toolHref, target: '_blank', rel: 'noopener noreferrer' }, 'Open in a new tab ', ic('external', 14)) : null),
+        // The school's syllabus tool (Simple Syllabus at Purdue), shown in place when same-origin.
+        launch ? h('iframe', { class: 'viewer', src: launch, title: tool.title || 'Syllabus', referrerpolicy: 'same-origin' })
+          : extLaunch ? h('div', { class: 'linkcard' }, ic('syllabus', 28),
+              h('div', null, h('div', { class: 't' }, tool.title || 'Course Syllabus'), h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' }, extLaunch)),
+              h('a', { class: 'btn primary', href: extLaunch, target: '_blank', rel: 'noopener noreferrer' }, 'Open in a new tab ', ic('external', 14)))
+          : null,
+        overview ? [toolHref ? h('h2', { class: 'sect' }, 'Course overview') : null, overview] : null,
+        attachHref ? [
+          !overview && toolHref ? h('h2', { class: 'sect' }, 'Course overview') : null,
+          h('div', { class: 'linkcard' }, ic('file', 24),
+            h('div', null, h('div', { class: 't' }, 'Syllabus attachment'), h('div', { class: 'muted small' }, 'Attached to Brightspace Course Overview')),
+            h('a', { class: 'btn', href: attachHref, target: '_blank', rel: 'noopener noreferrer' }, 'Open attachment ', ic('external', 14))),
+        ] : null,
+        !hasContent ? h('p', { class: 'muted' }, 'This course has no syllabus tool or overview text in Brightspace.') : null,
         docs.length ? [h('h2', { class: 'sect' }, 'Syllabus files'), h('ul', { class: 'filelist' }, docs.map((f) => h('li', null, ic('file', 16), ' ', h('a', { href: courseHref(course.id, 'modules', f.id) }, f.title))))] : null,
         h('h2', { class: 'sect' }, 'Course Summary'),
         dated.length
-          ? h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Date'), h('th', null, 'Details'), h('th', { class: 'num' }, 'Due'))),
-              h('tbody', null, dated.map((a) => h('tr', null, h('td', { class: 'nowrap' }, ui.fmt.short.format(new Date(a.due_at))), h('td', null, h('span', { class: 'iic ok inline' }, ic(KIND[a.kind].icon, 18)), ' ', h('a', { href: itemHref(course.id, a) }, a.name)), h('td', { class: 'num muted small' }, `due by ${ui.fmt.time.format(new Date(a.due_at))}`)))))
+          ? h('div', { class: 'tablewrap' }, h('table', { class: 'grid' }, h('thead', null, h('tr', null, h('th', null, 'Date'), h('th', null, 'Details'), h('th', { class: 'num' }, 'Due'))),
+              h('tbody', null, dated.map((a) => h('tr', null, h('td', { class: 'nowrap' }, ui.fmt.short.format(new Date(a.due_at))), h('td', null, h('span', { class: 'iic ok inline' }, ic(KIND[a.kind].icon, 18)), ' ', h('a', { href: itemHref(course.id, a) }, a.name)), h('td', { class: 'num muted small' }, `due by ${ui.fmt.time.format(new Date(a.due_at))}`))))))
           : ui.empty('No dated work in this course.'),
       ],
       side: ui.todoSide([course], { labels: false, gradesHref: courseHref(course.id, 'grades'), only: course.id }),

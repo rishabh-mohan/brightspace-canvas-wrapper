@@ -167,6 +167,7 @@
     // Enrolments, all pages (capped).
     const enrolments = [];
     let bookmark = '';
+    const seenBookmarks = new Set();
     for (let page = 0; page < 10; page++) {
       const q = bookmark ? `?bookmark=${encodeURIComponent(bookmark)}` : '';
       const r =
@@ -174,8 +175,11 @@
           ? await probe('account', 'My enrolments', 'lp/enrollments/myenrollments/', `${lp}/enrollments/myenrollments/${q}`)
           : await call(`${lp}/enrollments/myenrollments/${q}`);
       enrolments.push(...(r.body?.Items || []));
-      if (!r.body?.PagingInfo?.HasMoreItems) break;
-      bookmark = r.body.PagingInfo.Bookmark;
+      const rawNext = r.body?.PagingInfo?.HasMoreItems ? r.body.PagingInfo.Bookmark : null;
+      const next = rawNext == null ? '' : String(rawNext).trim();
+      if (!next || seenBookmarks.has(next)) break;
+      seenBookmarks.add(next);
+      bookmark = next;
     }
     const typeCodes = {};
     for (const e of enrolments) {
@@ -254,21 +258,26 @@
       await c('My updates', 'updates/myUpdates');
       await c('Course overview (syllabus)', 'overview');
       // Links on the course home page that the wrapper looks for (Simple Syllabus, notification
-      // settings). Records whether each was found and the shape of its address (digits masked).
+      // settings). Records whether each was found and the shape of its address (digits and query values masked).
       try {
         const res = await fetch(`/d2l/home/${ou}`, { credentials: 'same-origin' });
         const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
         const links = [...doc.querySelectorAll('[href]')].map((el) => ({ text: (el.getAttribute('text') || el.textContent || '').replace(/\s+/g, ' ').trim(), href: el.getAttribute('href') || '' })).filter((l) => l.text && /^\/d2l\//.test(l.href));
-        const shape = (re) => {
+        const maskHref = (href) =>
+          href.replace(/#.*$/, '').replace(/([?&](?!type=)[^=&]+=)[^&]+/gi, '$1…').replace(/\d+/g, '#');
+        const linkShape = (re) => {
           const l = links.find((x) => re.test(x.text));
-          return l ? l.href.replace(/\d+/g, '#').replace(/rcode=[^&]+/, 'rcode=…') : null;
+          return l ? maskHref(l.href) : null;
         };
         row('Course home page links', { status: res.status });
-        // Every link's name and the shape of its address (digits masked), so tools such as
-        // Course Tools and Class Progress can be checked against what the wrapper shows.
-        const seen = new Set();
-        const navLinks = links.filter((l) => l.text.length <= 60 && !seen.has(l.text) && seen.add(l.text)).map((l) => ({ text: l.text, path: l.href.replace(/\d+/g, '#').replace(/rcode=[^&]+/, 'rcode=…') }));
-        report.results.push({ group, label: 'Course home page links', status: res.status, linkCount: links.length, syllabus: shape(/syllabus/i), notifications: shape(/notification/i), navLinks });
+        // Structural counts of masked link paths only (never raw link text or query values).
+        const pathCounts = {};
+        for (const l of links) {
+          const p = maskHref(l.href);
+          pathCounts[p] = (pathCounts[p] || 0) + 1;
+        }
+        const navLinks = Object.entries(pathCounts).map(([path, count]) => ({ path, count }));
+        report.results.push({ group, label: 'Course home page links', status: res.status, linkCount: links.length, syllabus: linkShape(/syllabus/i), notifications: linkShape(/notification/i), navLinks });
       } catch (e) {
         report.results.push({ group, label: 'Course home page links', error: String(e) });
       }
@@ -296,7 +305,11 @@
           const text = (await res.text()).replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/g, ' ').replace(/\s+/g, ' ');
           const near = (word) => {
             const m = text.match(new RegExp(`.{0,25}\\b${word}\\b.{0,25}`, 'i'));
-            return m ? m[0].replace(/\d/g, '#') : null; // digits masked
+            return m
+              ? m[0]
+                  .replace(/\d+/g, '#')
+                  .replace(/\p{L}+/gu, (w) => (/^(?:attempts?|allowed|completed|remaining|unlimited|of|in|progress)$/i.test(w) ? w : 'W'))
+              : null; // digits and non-structural words masked
           };
           const r = { status: res.status, contentType: res.headers.get('content-type') };
           row('Quiz summary page (first quiz)', r);

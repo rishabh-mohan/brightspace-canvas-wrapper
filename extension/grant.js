@@ -8,7 +8,7 @@ const site = ed ? 'edstem.org' : 'gradescope.com';
 document.title = `Allow ${ed ? 'Ed Discussion' : 'Gradescope'} access`;
 document.querySelector('h1').textContent = document.title;
 document.getElementById('why').textContent = ed
-  ? 'The Ed reader needs this extension to be allowed on edstem.org. It only reads your Ed course list and course lessons, with the API token you gave it, and changes nothing there.'
+  ? 'The Ed reader needs this extension to be allowed on edstem.org. It only reads your Ed course list, lessons, announcements/threads, and diagnostic inspection details (when checking Ed), with the API token you gave it, and changes nothing there.'
   : 'The Gradescope reader needs this extension to be allowed on gradescope.com. It only reads your Gradescope account page and course pages, with your own sign-in, and changes nothing there.';
 const button = document.getElementById('grant');
 button.textContent = `Allow ${site}`;

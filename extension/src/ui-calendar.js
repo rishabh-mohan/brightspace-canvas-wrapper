@@ -21,7 +21,9 @@
     const fetched = await data.calendar(shown.map((c) => c.id), gridStart.getTime(), gridEnd.getTime());
     const names = new Map(courses.map((c) => [c.id, nameOf(c)]));
     // The student's own To Do items sit on the calendar too.
-    const mine = settings.calHidden.includes(0) ? [] : ui.personalItems(gridStart.getTime(), gridEnd.getTime(), null).map((t) => ({ personal: t, title: t.name, course_id: t.course_id, start_at: t.due_at, all_day: false }));
+    const personalCourses = new Set(shown.map((c) => c.id));
+    if (!hidden.has(0)) personalCourses.add(null);
+    const mine = ui.personalItems(gridStart.getTime(), gridEnd.getTime(), personalCourses).map((t) => ({ personal: t, title: t.name, course_id: t.course_id, start_at: t.due_at, all_day: false }));
     const outside = (await ui.externalWork(shown).catch(() => []))
       .filter((i) => i.due_at && Date.parse(i.due_at) >= gridStart.getTime() && Date.parse(i.due_at) <= gridEnd.getTime())
       .map((i) => ({ external: i, title: i.name, course_id: i.course_id, start_at: i.due_at, all_day: false }));
@@ -39,8 +41,12 @@
       const time = e.all_day ? '' : ui.fmt.time.format(new Date(e.start_at));
       const label = full ? [time ? h('span', { class: 'etime' }, `${time} `) : null, e.title, h('span', { class: 'muted' }, ` · ${where}`)] : e.title;
       const attrs = { class: 'event', style: `--c:${e.course_id == null ? 'var(--muted)' : colorOf(e.course_id)}`, title: `${e.title} · ${time ? `${time} · ` : ''}${where}` };
-      if (e.personal) return h('button', { ...attrs, type: 'button', onclick: () => ui.todoDialog(e.personal, listed) }, label);
-      if (e.external) return h('a', { ...attrs, href: e.external.html_url, target: '_blank', rel: 'noopener noreferrer', title: `${attrs.title} · ${e.external.source}` }, label);
+      if (e.personal) return h('button', { ...attrs, type: 'button', onclick: () => eventDialog(e, where) }, label);
+      if (e.external) {
+        const href = ui.webHref(e.external.html_url);
+        const extAttrs = { ...attrs, title: `${attrs.title} · ${e.external.source}` };
+        return href ? h('a', { ...extAttrs, href, target: '_blank', rel: 'noopener noreferrer' }, label) : h('div', extAttrs, label);
+      }
       if (!e.associated) return h('button', { ...attrs, type: 'button', onclick: () => eventDialog(e, where) }, label);
       const href = e.html_url && ui.wrapHref(e.html_url);
       return href ? h('a', { ...attrs, href }, label) : h('div', attrs, label);
@@ -54,6 +60,24 @@
       const end = e.end_at ? new Date(e.end_at) : null;
       const time = e.all_day ? ui.fmt.day.format(start) : `${ui.fmt.day.format(start)}, ${ui.fmt.time.format(start)}${end && end > start ? ` – ${ui.fmt.time.format(end)}` : ''}`;
       const close = () => overlay.remove();
+      let details = null;
+      let footer = null;
+      if (e.personal) {
+        details = e.personal.details ? ui.prose('', e.personal.details) : null;
+        const plink = ui.webHref(e.personal.link);
+        footer = h('div', { class: 'row' },
+          plink ? h('a', { class: 'btn', href: plink, target: '_blank', rel: 'noopener noreferrer' }, 'Open link ', ic('external', 14)) : null,
+          ui.button('Edit', () => { close(); ui.todoDialog(e.personal, listed); }, 'primary'));
+      } else {
+        details = e.description ? (/<[a-z/!]/i.test(e.description) ? ui.prose(e.description, '') : ui.prose('', e.description)) : null;
+        const wrap = e.html_url && ui.wrapHref(e.html_url);
+        const ext = !wrap && e.html_url && ui.webHref(e.html_url);
+        footer = wrap
+          ? h('div', { class: 'row' }, h('a', { class: 'btn', href: wrap, onclick: close }, 'More details'))
+          : ext
+            ? h('div', { class: 'row' }, h('a', { class: 'btn', href: ext, target: '_blank', rel: 'noopener noreferrer', onclick: close }, 'More details ', ic('external', 14)))
+            : null;
+      }
       const overlay = h('div', { class: 'modal', onclick: (ev) => ev.target === overlay && close(), onkeydown: (ev) => ev.key === 'Escape' && (ev.stopPropagation(), close()) },
         h('div', { class: 'dialog', role: 'dialog', 'aria-label': e.title, style: `border-top:6px solid ${e.course_id == null ? 'var(--muted)' : colorOf(e.course_id)}` },
           h('div', { class: 'trayhead' }, h('h2', null, e.title), h('button', { class: 'iconbtn', type: 'button', 'aria-label': 'Close', onclick: close }, ic('close'))),
@@ -61,8 +85,9 @@
             h('dt', null, ic('calendar', 16)), h('dd', null, time),
             e.location ? [h('dt', null, ic('home', 16)), h('dd', null, e.location)] : null,
             h('dt', null, h('span', { class: 'dot', style: `background:${e.course_id == null ? 'var(--muted)' : colorOf(e.course_id)}` })), h('dd', null, where)),
-          e.description ? ui.prose(e.description, e.description) : null,
-          e.html_url ? h('div', { class: 'row' }, h('a', { class: 'btn', href: e.html_url, onclick: close }, 'More details')) : null));
+          details,
+          footer));
+      overlay._bsxClose = close;
       app.append(overlay);
       overlay.querySelector('.iconbtn').focus();
     }

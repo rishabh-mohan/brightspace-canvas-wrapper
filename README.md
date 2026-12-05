@@ -1,15 +1,18 @@
 # Brightspace Canvas Wrapper
 
+[![Install on Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-Install-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/brightspace-canvas-wrappe/ediicphlmlkiglmhnmfdkinefbnbckbp)
+[![Install on Firefox Add-ons](https://img.shields.io/badge/Firefox_Add--ons-Install-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white)](https://addons.mozilla.org/en-US/firefox/addon/brightspace-canvas-wrapper/)
+
 A Firefox (and Chrome/Edge) extension that shows your Brightspace courses in a Canvas-style layout: course cards, a To Do list, modules, assignments, grades with What-If scores, and a calendar. Optionally, it also pulls in your Gradescope and Ed Discussion work.
 
 It works on any school's Brightspace (`*.brightspace.com`) with a student account, using your own sign-in. It is unofficial and not affiliated with D2L or Instructure.
 
 ## Install
 
-- **Firefox, permanently:** install the signed version from Firefox Add-ons (your own link from the Developer Hub).
+- **Chrome or Edge:** install from the [Chrome Web Store](https://chromewebstore.google.com/detail/brightspace-canvas-wrappe/ediicphlmlkiglmhnmfdkinefbnbckbp).
+- **Firefox (desktop & Android):** install from [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/brightspace-canvas-wrapper/).
 - **Firefox, for testing:** open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on…**, and pick `extension/manifest.json`. It is removed when Firefox closes.
-- **Firefox for Android:** install the signed version from Firefox Add-ons.
-- **Chrome or Edge:** run `powershell -File tools\package.ps1` (or `node tools/chrome.js dist/chrome`). Then open `chrome://extensions` (`edge://extensions` in Edge), turn on **Developer mode**, choose **Load unpacked**, and pick the `dist/chrome` folder. The Chrome build is the same extension with a Chrome-style manifest.
+- **Chrome or Edge, from source:** run `powershell -File tools\package.ps1` (or `node tools/chrome.js dist/chrome`). Then open `chrome://extensions` (`edge://extensions` in Edge), turn on **Developer mode**, choose **Load unpacked**, and pick the `dist/chrome` folder. The Chrome build is the same extension with a Chrome-style manifest.
 
 Needs Firefox 140 or later (Firefox for Android 142 or later), or Chrome or Edge 121 or later. Then sign in to Brightspace and open its home page.
 

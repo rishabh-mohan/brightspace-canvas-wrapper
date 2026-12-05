@@ -13,23 +13,30 @@
 
   // index: [{ title, where, kind, text, body? }]. Returns a searcher to call on each keystroke.
   function make(index) {
-    const rows = index.map((r) => ({ r, title: r.title || '', all: `${r.title || ''} ${r.text || ''} ${r.where || ''} ${r.kind || ''}` }));
-    // Lower-cased copies, made once rather than on every keystroke. A row's body is filled in
-    // (or emptied) after the searcher is made, so its copy is redone when the body changes.
-    const lows = new WeakMap(); // r -> { all, head, body, bodyLow }
-    for (const row of rows) lows.set(row.r, { all: row.all.toLowerCase(), head: `${row.r.title} ${row.r.where}`.toLowerCase(), body: null, bodyLow: '' });
-    const low = (r) => {
-      const l = lows.get(r);
-      if (l.body !== (r.body || '')) {
-        l.body = r.body || '';
-        l.bodyLow = l.body.toLowerCase();
+    const rows = index.map((r) => {
+      const _title = (r.title || '').toLowerCase();
+      const _where = (r.where || '').toLowerCase();
+      const _kind = (r.kind || '').toLowerCase();
+      const _text = (r.text || '').toLowerCase();
+      const _bodyRaw = r.body || '';
+      const _body = _bodyRaw.toLowerCase();
+      const _head = `${_title} ${_where} ${_kind} ${_text}`;
+      return { r, title: r.title || '', all: `${r.title || ''} ${r.text || ''} ${r.where || ''} ${r.kind || ''}`, _title, _where, _kind, _text, _body, _head, _bodyRaw };
+    });
+    // Refresh cached lowercased body only if filetext indexing updated r.body in place.
+    const bodyOf = (row) => {
+      const cur = row.r.body || '';
+      if (cur !== row._bodyRaw) {
+        row._bodyRaw = cur;
+        row._body = cur.toLowerCase();
       }
-      return l;
+      return row._body;
     };
     const fuse = new Fuse(rows, {
       keys: [{ name: 'title', weight: 2 }, { name: 'all', weight: 1 }],
       includeScore: true,
       ignoreLocation: true, // a word late in a long title counts as much as an early one
+      ignoreFieldNorm: true, // long announcements are not penalized below short fuzzy matches
       threshold: 0.34,
       useExtendedSearch: true, // space-separated words must all match
     });
@@ -42,34 +49,30 @@
       // A match that only works by forgiving typos ("edge" in "allergen") ranks below every result
       // that has all the words as typed, the plain matches inside files included.
       const out = hits.map((h) => {
-        seen.add(h.item.r);
-        const l = low(h.item.r);
-        const { all } = l;
-        let item;
-        if (words.every((w) => all.includes(w))) item = { ...h.item.r, score: h.score };
-        else {
-          // Typo-only on its name, but every word is in its text as typed: ranks as a text hit.
-          const body = l.bodyLow;
-          const inText = body && words.every((w) => body.includes(w) || all.includes(w));
-          item = { ...h.item.r, score: inText ? Math.min(FILE_SCORE, h.score + TYPO_PENALTY) : h.score + TYPO_PENALTY };
-        }
+        const row = h.item;
+        seen.add(row.r);
+        const body = bodyOf(row);
+        const exact = words.every((w) => row._head.includes(w));
+        // Typo-only on its name, but every word is in its text as typed: ranks as a text hit.
+        const inText = !exact && body && words.every((w) => body.includes(w) || row._head.includes(w));
+        const score = exact ? h.score : inText ? Math.min(FILE_SCORE, h.score + TYPO_PENALTY) : h.score + TYPO_PENALTY;
         // A file whose name matched may also say why from inside it.
-        if (item.body && !item.snippet && words.some((w) => l.bodyLow.includes(w))) item.snippet = snippet(item.body, words, 140, l.bodyLow);
-        return item;
+        const snip = !row.r.snippet && body && words.some((w) => body.includes(w)) ? snippet(row.r.body, words, 140, body) : '';
+        return snip ? { ...row.r, score, snippet: snip } : { ...row.r, score };
       });
-      for (const r of index) {
-        if (seen.has(r) || !r.body) continue;
-        const l = low(r);
-        if (words.every((w) => l.bodyLow.includes(w) || l.head.includes(w))) out.push({ ...r, score: FILE_SCORE, snippet: snippet(r.body, words, 140, l.bodyLow) });
+      for (const row of rows) {
+        if (seen.has(row.r)) continue;
+        const body = bodyOf(row);
+        if (body && words.every((w) => body.includes(w) || row._head.includes(w))) out.push({ ...row.r, score: FILE_SCORE, snippet: snippet(row.r.body, words, 140, body) });
       }
       return out.sort((a, b) => a.score - b.score).slice(0, limit);
     };
   }
 
   // About `size` characters of `text` around the first word found, with … where cut.
-  // `low` is text.toLowerCase(), when the caller already has it.
-  function snippet(text, words, size = 140, low = text.toLowerCase()) {
-    const at = Math.min(...words.map((w) => low.indexOf(w)).filter((n) => n >= 0));
+  function snippet(text, words, size = 140, low = null) {
+    const lc = low ?? text.toLowerCase();
+    const at = Math.min(...words.map((w) => lc.indexOf(w)).filter((n) => n >= 0));
     if (!Number.isFinite(at)) return '';
     let start = Math.max(0, at - Math.floor(size / 3));
     const space = start > 0 ? text.indexOf(' ', start) : -1;

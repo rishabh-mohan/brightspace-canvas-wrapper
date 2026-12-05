@@ -4,8 +4,11 @@ const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 const path = require('path');
+const { MessageChannel } = require('worker_threads');
 const ext = process.argv[2] || path.join(__dirname, '..', 'extension');
 const source = fs.readFileSync(path.join(ext, 'src', 'filetext.js'), 'utf8');
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 
 // A filetext with a reader frame that takes `readMs` per file. With `clock`, time is fake: the
 // module's timers and Date.now follow clock.now, and each read moves it on by readMs.
@@ -14,6 +17,7 @@ function load({ readMs = 50, clock = null } = {}) {
   const log = [];
   const writes = [];
   const timers = [];
+  const ports = [];
   const fake = clock && {
     setTimeout: (fn, ms) => { const t = { fn, at: clock.now + ms }; timers.push(t); return t; },
     clearTimeout: (t) => { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); },
@@ -26,48 +30,63 @@ function load({ readMs = 50, clock = null } = {}) {
       t.fn();
     }
   };
-  const reply = (data) => on.message({ source: frame.contentWindow, origin: 'https://ext.test', data });
   const frame = {
     style: {},
     setAttribute() {},
+    remove() {},
     contentWindow: {
-      postMessage(m) {
-        log.push(`read ${m.bytes.tag}`);
-        if (clock) {
-          advance(readMs);
-          setImmediate(() => reply({ type: 'bsx-text', id: m.id, text: `text of ${m.bytes.tag}` }));
-        } else setTimeout(() => reply({ type: 'bsx-text', id: m.id, text: `text of ${m.bytes.tag}` }), readMs);
+      postMessage(msg, targetOrigin, transfer) {
+        assert.strictEqual(msg.type, 'bsx-init');
+        assert.strictEqual(targetOrigin, 'https://ext.test');
+        const peer = transfer[0];
+        ports.push(peer);
+        peer.onmessage = (ev) => {
+          const m = ev.data;
+          if (m.type === 'bsx-close') { peer.close(); return; }
+          if (m.type !== 'bsx-text') return;
+          const tag = dec.decode(m.bytes);
+          log.push(`read ${tag}`);
+          if (clock) {
+            advance(readMs);
+            setImmediate(() => peer.postMessage({ type: 'bsx-text', id: m.id, text: `text of ${tag}` }));
+          } else setTimeout(() => peer.postMessage({ type: 'bsx-text', id: m.id, text: `text of ${tag}` }), readMs);
+        };
+        peer.postMessage({ type: 'bsx-ready' });
       },
     },
   };
   const ctx = {
     BSX: {},
     location: { host: 'x', href: 'https://x/' },
-    URL, console,
+    URL, AbortController, MessageChannel, console,
     setTimeout: fake ? fake.setTimeout : setTimeout,
     clearTimeout: fake ? fake.clearTimeout : clearTimeout,
     addEventListener: (type, fn) => (on[type] = fn),
     chrome: { runtime: { getURL: () => 'https://ext.test/ocr/ocr.html' }, storage: { local: { get: async () => ({}), set: (v) => writes.push({ at: clock ? clock.now : Date.now(), v }) } } },
-    document: { createElement: () => { setImmediate(() => reply({ type: 'bsx-text-ready' })); return frame; }, documentElement: { append() {} } },
+    document: { createElement: () => frame, documentElement: { append(el) { setImmediate(() => el.onload && el.onload()); } } },
     fetch: async (url) => {
       log.push(`fetch ${url}`);
       await new Promise((r) => setImmediate(r));
       if (url === '/bad.pdf') return { ok: false, status: 404, headers: { get: () => null } };
-      return { ok: true, headers: { get: (h) => (h === 'content-type' ? 'application/pdf' : null) }, arrayBuffer: async () => Object.assign(new ArrayBuffer(4), { tag: url }) };
+      return { ok: true, headers: { get: (h) => (h === 'content-type' ? 'application/pdf' : null) }, arrayBuffer: async () => enc.encode(url).buffer };
     },
   };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   if (fake) vm.runInContext('Date.now = () => globalThis.__now();', Object.assign(ctx, { __now: fake.Date.now }));
   vm.runInContext(source, ctx);
-  return { ft: ctx.BSX.filetext, on, log, writes, advance };
+  const cleanup = () => {
+    ctx.BSX.filetext.stop();
+    for (const p of ports) try { p.close(); } catch {}
+  };
+  return { ft: ctx.BSX.filetext, on, log, writes, advance, cleanup };
 }
 const filesOf = (urls) => urls.map((u, i) => ({ course: 1, item: { id: i, url: u, file_url: u, updated_at: 't' } }));
 
 (async () => {
   // Quick reads: every file read once, in order; the next download overlaps the current read.
   {
-    const { ft, log, writes } = load();
+    const { ft, log, writes, cleanup } = load();
     const files = filesOf(['/a.pdf', '/bad.pdf', '/b.pdf', '/c.pdf']);
     const each = [];
     await ft.index(files, { onEach: (c, item, text) => each.push(`${item.id}:${text}`) });
@@ -80,12 +99,13 @@ const filesOf = (urls) => urls.map((u, i) => ({ course: 1, item: { id: i, url: u
     log.length = 0;
     await ft.index(files);
     assert.strictEqual(log.length, 0, 'nothing left to read: no downloads');
+    cleanup();
   }
 
   // Slow reads (3 s each, fake clock): at most one write per 10 s while reading, plus one after.
   {
     const clock = { now: 1e6 };
-    const { ft, writes, advance } = load({ readMs: 3000, clock });
+    const { ft, writes, advance, cleanup } = load({ readMs: 3000, clock });
     const files = filesOf(Array.from({ length: 10 }, (_, i) => `/f${i}.pdf`));
     await ft.index(files);
     const during = writes.length;
@@ -94,18 +114,20 @@ const filesOf = (urls) => urls.map((u, i) => ({ course: 1, item: { id: i, url: u
     advance(1000);
     assert.strictEqual(writes.length, during + 1, 'the end of the run is saved within a second');
     assert.strictEqual(Object.keys(writes.at(-1).v['bsxText:x']).length, 10);
+    cleanup();
   }
 
   // Leaving the page writes what is waiting at once.
   {
     const clock = { now: 1e6 };
-    const { ft, on, writes, advance } = load({ readMs: 3000, clock });
+    const { ft, on, writes, advance, cleanup } = load({ readMs: 3000, clock });
     await ft.index(filesOf(['/a.pdf', '/b.pdf']));
     assert.strictEqual(writes.length, 0, 'not written yet');
     on.pagehide();
     assert.strictEqual(writes.length, 1, 'written on pagehide');
     advance(20e3);
     assert.strictEqual(writes.length, 1, 'and not again');
+    cleanup();
   }
   console.log('filetext: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

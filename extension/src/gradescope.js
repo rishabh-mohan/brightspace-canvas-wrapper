@@ -16,18 +16,38 @@ BSX.gradescope = (() => {
   const accountCourses = new WeakMap(); // /account answer -> its courses
   const runtime = (globalThis.browser || globalThis.chrome)?.runtime;
 
+  const signedOut = (res) => {
+    if (!res) return false;
+    if (res.status === 401) return true;
+    try {
+      const u = new URL(res.url);
+      if (!/^(?:[^.]+\.)?gradescope\.com$/i.test(u.hostname)) return true;
+      if (u.pathname === '/' || /^\/(login|saml|sso|auth|users\/sign_in)/i.test(u.pathname)) return true;
+    } catch {}
+    return false;
+  };
+
   function page(path) {
     const hit = cache.get(path);
     if (hit && Date.now() - hit.at < TTL) return hit.promise;
+    let entry;
     const promise = (async () => {
       if (!runtime || !runtime.sendMessage) throw new Error('Gradescope reading is not available here.');
       const res = await runtime.sendMessage({ type: 'bsx-gradescope', path });
       if (res && res.error === 'permission') throw Object.assign(new Error('Gradescope access is not allowed yet.'), { code: 'permission' });
       if (!res || res.error) throw new Error((res && res.error) || 'No answer from the extension.');
+      if (signedOut(res)) {
+        if (cache.get(path) === entry) cache.delete(path);
+        return res;
+      }
+      if (res.status >= 400 || (typeof res.status === 'number' && (res.status < 200 || res.status >= 300))) {
+        throw Object.assign(new Error(`Gradescope returned ${res.status}`), { code: 'http', status: res.status });
+      }
       return res; // { status, url, html }
     })();
-    cache.set(path, { at: Date.now(), promise });
-    promise.catch(() => cache.delete(path));
+    entry = { at: Date.now(), promise };
+    cache.set(path, entry);
+    promise.catch(() => { if (cache.get(path) === entry) cache.delete(path); });
     return promise;
   }
 
@@ -41,13 +61,6 @@ BSX.gradescope = (() => {
     const t = Date.parse(m ? `${m[1]}T${m[2]}${m[3] === 'Z' ? 'Z' : `${m[3]}:${m[4] || '00'}`}` : s);
     return Number.isFinite(t) ? new Date(t).toISOString() : null;
   }
-
-  const signedOut = (res) => {
-    try {
-      if (/^\/login/.test(new URL(res.url).pathname)) return true;
-    } catch {}
-    return res.status === 401;
-  };
 
   function parseCourses(html) {
     const doc = parse(html);
@@ -74,7 +87,7 @@ BSX.gradescope = (() => {
       const href = link ? link.getAttribute('href') : '';
       const id = (href.match(/\/assignments\/(\d+)/) || [])[1] || (button && button.getAttribute('data-assignment-id')) || name;
       const status = text(cells[0]);
-      const points = status.match(/^(-?\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+      const points = status.match(/^\s*(-?\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)(?!(?:\d|\.\d|\s*\/))/);
       const due = cells[1] ? cells[1].querySelectorAll('.submissionTimeChart--dueDate') : [];
       out.push({
         id: String(id),
@@ -91,9 +104,16 @@ BSX.gradescope = (() => {
   }
 
   // Subject and number, e.g. "MATH201" from "wl.202710.MATH.20100.102" or "MATH 20100".
+  const TERM_WORDS = new Set(['FA', 'FALL', 'SP', 'SPR', 'SU', 'SUM', 'WI', 'WIN', 'TERM', 'SEM', 'FY', 'AY', 'YR', 'SEC', 'CRN']);
   const subjectKey = (s) => {
-    const m = String(s || '').toUpperCase().match(/\b([A-Z]{2,5})[\s.]?(\d{3})(\d{2})?\b/);
-    return m ? m[1] + m[2] : null;
+    const str = String(s || '').toUpperCase();
+    for (const m of str.matchAll(/(?<![A-Z0-9])([A-Z]{2,5})[\s._-]?(\d{2,5})([A-Z])?(?![A-Z0-9])/g)) {
+      if (TERM_WORDS.has(m[1])) continue;
+      let num = m[2];
+      if (num.length === 5 && num.endsWith('00')) num = num.slice(0, 3);
+      return m[1] + num + (m[3] || '');
+    }
+    return null;
   };
 
   // The Gradescope course that belongs to a Brightspace course: same short name as the
@@ -106,12 +126,13 @@ BSX.gradescope = (() => {
     return (key && gsCourses.find((g) => subjectKey(g.short_name) === key || subjectKey(g.name) === key)) || null;
   }
 
-  // Work for one Brightspace course. state: ok | signed_out | no_match | no_permission
+  // Work for one Brightspace course. state: ok | signed_out | no_match | no_permission | error
   async function forCourse(course) {
     try {
       return await readCourse(course);
     } catch (e) {
       if (e && e.code === 'permission') return { state: 'no_permission', items: [] };
+      if (e && e.code === 'http') return { state: 'error', items: [] };
       throw e;
     }
   }
@@ -126,7 +147,7 @@ BSX.gradescope = (() => {
     const res = await page(`/courses/${gs.id}`);
     if (signedOut(res)) return { state: 'signed_out', items: [] };
     const items = parseAssignments(res.html, gs.id).map((a, n) => {
-      const submitted = a.score != null || (!/^no submission$/i.test(a.status) && a.status !== '');
+      const submitted = a.score != null || (!/\b(no submission|not submitted|not graded|unsubmitted|unlinked)\b/i.test(a.status) && /\b(submitted|graded|late)\b/i.test(a.status));
       return {
         kind: 'external',
         source: 'Gradescope',
@@ -152,5 +173,5 @@ BSX.gradescope = (() => {
     return results.flatMap((r) => r.items);
   }
 
-  return { forCourse, forCourses, parseCourses, parseAssignments, toIso, match, clear: () => cache.clear() };
+  return { forCourse, forCourses, parseCourses, parseAssignments, toIso, match, subjectKey, clear: () => cache.clear() };
 })();

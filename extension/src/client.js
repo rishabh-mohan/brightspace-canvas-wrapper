@@ -6,9 +6,14 @@ BSX.client = (() => {
   const TTL = 2 * 60 * 1000;
   const MAX_CONCURRENT = 4;
   const MAX_PAGES = 20;
+  const RETRY_DELAYS = [500, 1500];
+  const MAX_RETRY_MS = 4000;
+  const AUTH_URL = /\/d2l\/(login|lp\/auth\/)/i;
+  const WHOAMI = /\/users\/whoami\/?(?:\?|$)/;
   const cache = new Map();
   // Requests waiting for a slot. Checks of an answer already shown from storage go last, so
   // a request with nothing to show yet never waits behind hundreds of them (deep search).
+  const pages = new Map();
   const urgent = [];
   const later = [];
   let active = 0;
@@ -20,6 +25,8 @@ BSX.client = (() => {
       this.status = status;
     }
   }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   function slot(low = false) {
     return new Promise((resolve) => {
@@ -37,17 +44,47 @@ BSX.client = (() => {
     if (next) next();
   }
 
-  async function raw(path, { low = false } = {}) {
+  async function withSlot(fn, low = false) {
     await slot(low);
     try {
-      const res = await fetch(path, { credentials: 'same-origin' });
-      if (!res.ok) throw new ApiError(res.status, path);
-      // An expired session answers with a sign-in page instead of data.
-      const type = res.headers ? res.headers.get('content-type') : null;
-      if (type != null && !/json/i.test(type)) throw new ApiError(401, path);
-      return await res.json();
+      return await fn();
     } finally {
       release();
+    }
+  }
+
+  function retryDelay(res, attempt) {
+    const fallback = RETRY_DELAYS[attempt] ?? 1500;
+    const h = res.headers ? (res.headers.get('retry-after') ?? res.headers.get('Retry-After')) : null;
+    if (h == null) return fallback;
+    const s = String(h).trim();
+    if (!s) return fallback;
+    if (/^-?\d+(\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? Math.min(n * 1000, MAX_RETRY_MS) : fallback;
+    }
+    const at = Date.parse(s);
+    return Number.isNaN(at) ? fallback : Math.min(Math.max(0, at - Date.now()), MAX_RETRY_MS);
+  }
+
+  async function raw(path, { low = false } = {}) {
+    for (let attempt = 0; ; attempt++) {
+      let delay = null;
+      const out = await withSlot(async () => {
+        const res = await fetch(path, { credentials: 'same-origin' });
+        if (res.status === 429 && attempt < RETRY_DELAYS.length) {
+          delay = retryDelay(res, attempt);
+          return null;
+        }
+        if (res.status === 401 || AUTH_URL.test(res.url || '')) throw new ApiError(401, path);
+        if (!res.ok) throw new ApiError(res.status, path);
+        // An expired session answers with a sign-in page instead of data.
+        const type = res.headers ? (res.headers.get('content-type') ?? res.headers.get('Content-Type')) : null;
+        if (type != null && !/json/i.test(type)) throw new ApiError(401, path);
+        return await res.json();
+      }, low);
+      if (delay == null) return out;
+      await sleep(delay);
     }
   }
 
@@ -63,15 +100,41 @@ BSX.client = (() => {
   const RESAVE = 60 * 60 * 1000; // an unchanged answer's date is written again at most this often
   const listeners = new Set();
   let saved = new Map(); // path -> { at, json }
+  let savedUserId = null;
   let bypass = false; // after Refresh, this page always waits for Brightspace
   let saveTimer = null;
   let changeTimer = null;
+  let generation = 0;
+  let forgetGen = 0;
+
+  function writeStore(value) {
+    if (!store) return;
+    try {
+      Promise.resolve(store.set({ [KEY]: value })).catch(() => {});
+    } catch {}
+  }
 
   const ready = (async () => {
+    const startForget = forgetGen;
     try {
+      if (!store) return;
       const v = (await store.get(KEY))?.[KEY];
-      if (v && typeof v.entries === 'object') {
-        for (const [p, e] of Object.entries(v.entries)) if (e && typeof e.json === 'string' && Date.now() - e.at < KEEP) saved.set(p, e);
+      if (forgetGen !== startForget) return;
+      if (v && typeof v === 'object') {
+        if (savedUserId == null && v.userId != null) savedUserId = String(v.userId);
+        if (v.entries && typeof v.entries === 'object') {
+          for (const [p, e] of Object.entries(v.entries)) {
+            if (e && typeof e.json === 'string') {
+              if (Date.now() - e.at < KEEP && !saved.has(p)) saved.set(p, e);
+              if (savedUserId == null && WHOAMI.test(p)) {
+                try {
+                  const who = JSON.parse(e.json);
+                  if (who && who.Identifier != null) savedUserId = String(who.Identifier);
+                } catch {}
+              }
+            }
+          }
+        }
       }
     } catch {}
   })();
@@ -79,6 +142,7 @@ BSX.client = (() => {
   function persist() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
+      saveTimer = null;
       const newest = [...saved.entries()].sort((a, b) => b[1].at - a[1].at);
       const entries = {};
       let total = 0;
@@ -86,15 +150,14 @@ BSX.client = (() => {
         if ((total += e.json.length) > MAX_TOTAL) break;
         entries[p] = e;
       }
-      try {
-        store.set({ [KEY]: { entries } });
-      } catch {}
+      writeStore(savedUserId != null ? { userId: savedUserId, entries } : { entries });
     }, 1000);
   }
 
   // Returns the answer as JSON, for the caller to compare with the saved copy.
   function remember(path, data) {
     const json = JSON.stringify(data);
+    if (typeof json !== 'string') return;
     const had = saved.get(path);
     if (json.length > MAX_ENTRY) {
       if (!saved.delete(path)) return json;
@@ -108,8 +171,15 @@ BSX.client = (() => {
 
   // Signed out, or a different person may sign in next: drop everything kept.
   function forget() {
+    generation++;
+    forgetGen++;
     saved = new Map();
-    persist();
+    savedUserId = null;
+    pages.clear();
+    cache.clear();
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    writeStore({ entries: {} });
     if (BSX.filetext) BSX.filetext.forget(); // text read from course files, too
     if (BSX.whatsnew) BSX.whatsnew.forget(); // and the What's New snapshot held by this page
     if (BSX.notices) BSX.notices.forget(); // and the Alerts list and read marks
@@ -136,7 +206,9 @@ BSX.client = (() => {
   function get(path, fetcher = raw) {
     const hit = cache.get(path);
     if (hit && Date.now() - hit.at < TTL) return hit.promise;
+    const gen = generation;
     const entry = { at: Date.now(), promise: null };
+    let forgotSelf = false;
     entry.promise = (async () => {
       await ready;
       const old = hit || bypass ? null : saved.get(path);
@@ -150,22 +222,51 @@ BSX.client = (() => {
       }
       // With a saved answer to show, the check with Brightspace waits behind requests that have none.
       const fresh = fetcher(path, { low: data != null });
-      let json = null; // set by the first handler, which runs before the second
-      fresh.then(
-        (d) => (json = remember(path, d)),
-        (e) => e instanceof ApiError && e.status === 401 && forget()
+      let json = null;
+      const savedFresh = fresh.then(
+        async (d) => {
+          if (WHOAMI.test(path) && d && d.Identifier != null) {
+            if (gen !== generation) return d;
+            const uid = String(d.Identifier);
+            if (savedUserId != null && savedUserId !== uid) {
+              forget();
+              savedUserId = uid;
+              json = remember(path, d);
+              cache.set(path, { at: Date.now(), promise: Promise.resolve(d) });
+              changed();
+              return d;
+            }
+            savedUserId = uid;
+          }
+          if (gen !== generation) return d;
+          json = remember(path, d);
+          return d;
+        },
+        (e) => {
+          if (e instanceof ApiError && e.status === 401) {
+            if (gen === generation && cache.get(path) === entry) forgotSelf = true;
+            forget();
+          }
+          throw e;
+        }
       );
-      if (data == null) return fresh;
-      fresh.then(
+      if (data == null) return savedFresh;
+      savedFresh.then(
         (d) => {
+          if (gen !== generation || cache.get(path) !== entry) return;
           entry.promise = Promise.resolve(d);
           if (json !== old.json) changed();
         },
         (e) => {
+          if (forgotSelf) {
+            changed();
+            return;
+          }
+          if (gen !== generation || cache.get(path) !== entry) return;
           // The saved answer no longer holds; redraw so the page shows the real outcome.
           saved.delete(path);
-          persist(); // so the next visit does not show it again
-          if (lasting(e)) entry.promise = fresh;
+          persist();
+          if (lasting(e)) entry.promise = savedFresh;
           else cache.delete(path);
           changed();
         }
@@ -173,7 +274,9 @@ BSX.client = (() => {
       return data;
     })();
     cache.set(path, entry);
-    entry.promise.catch((e) => lasting(e) || cache.delete(path));
+    entry.promise.catch((e) => {
+      if (!lasting(e) && cache.get(path) === entry) cache.delete(path);
+    });
     return entry.promise;
   }
 
@@ -206,13 +309,17 @@ BSX.client = (() => {
   // { PagingInfo: { Bookmark, HasMoreItems }, Items: [] }
   async function lpBookmarked(tail) {
     const items = [];
+    const seen = new Set();
     let bookmark = '';
     for (let page = 0; page < MAX_PAGES; page++) {
       const sep = tail.includes('?') ? '&' : '?';
       const r = await lp(bookmark ? `${tail}${sep}bookmark=${encodeURIComponent(bookmark)}` : tail);
       items.push(...(r.Items || []));
       if (!r.PagingInfo?.HasMoreItems) break;
-      bookmark = r.PagingInfo.Bookmark;
+      const next = r.PagingInfo.Bookmark;
+      if (!next || seen.has(next)) break;
+      seen.add(next);
+      bookmark = next;
     }
     return items;
   }
@@ -231,24 +338,35 @@ BSX.client = (() => {
   }
 
   // A Brightspace page's HTML (same origin, GET), for facts the API refuses students.
-  const pages = new Map();
   function page(path) {
     const hit = pages.get(path);
     if (hit && Date.now() - hit.at < TTL) return hit.promise;
-    const promise = (async () => {
-      await slot();
-      try {
-        const res = await fetch(path, { credentials: 'same-origin' });
-        if (!res.ok) throw new ApiError(res.status, path);
-        if (/\/d2l\/login/i.test(res.url || '')) throw new ApiError(401, path);
-        return await res.text();
-      } finally {
-        release();
+    const entry = { at: Date.now(), promise: null };
+    entry.promise = (async () => {
+      for (let attempt = 0; ; attempt++) {
+        let delay = null;
+        const out = await withSlot(async () => {
+          const res = await fetch(path, { credentials: 'same-origin' });
+          if (res.status === 429 && attempt < RETRY_DELAYS.length) {
+            delay = retryDelay(res, attempt);
+            return null;
+          }
+          if (res.status === 401 || AUTH_URL.test(res.url || '')) {
+            forget();
+            throw new ApiError(401, path);
+          }
+          if (!res.ok) throw new ApiError(res.status, path);
+          return await res.text();
+        });
+        if (delay == null) return out;
+        await sleep(delay);
       }
     })();
-    pages.set(path, { at: Date.now(), promise });
-    promise.catch(() => pages.delete(path));
-    return promise;
+    pages.set(path, entry);
+    entry.promise.catch(() => {
+      if (pages.get(path) === entry) pages.delete(path);
+    });
+    return entry.promise;
   }
 
   // The one write the wrapper makes: handing in an assignment, at the student's request.
@@ -259,6 +377,12 @@ BSX.client = (() => {
     try {
       xsrf = localStorage.getItem('XSRF.Token');
     } catch {}
+    if (!xsrf) {
+      try {
+        const r = await fetch('/d2l/lp/auth/xsrf-tokens', { credentials: 'same-origin' });
+        if (r.ok) xsrf = (await r.json())?.referrerToken || null;
+      } catch {}
+    }
     if (!xsrf) return { xsrf: null, bearer: null };
     try {
       const res = await fetch('/d2l/lp/auth/oauth2/token', {
@@ -267,7 +391,7 @@ BSX.client = (() => {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Csrf-Token': xsrf },
         body: 'scope=*:*:*',
       });
-      return { xsrf, bearer: res.ok ? (await res.json()).access_token || null : null };
+      return { xsrf, bearer: res.ok ? (await res.json())?.access_token || null : null };
     } catch {
       return { xsrf, bearer: null };
     }
@@ -280,6 +404,10 @@ BSX.client = (() => {
     if (t.bearer) headers.Authorization = `Bearer ${t.bearer}`;
     else if (t.xsrf) headers['X-Csrf-Token'] = t.xsrf;
     const res = await fetch(path, { method: 'POST', credentials: 'same-origin', headers, body });
+    if (res.status === 401 || AUTH_URL.test(res.url || '')) {
+      forget();
+      throw new ApiError(401, path);
+    }
     if (!res.ok) {
       let detail = '';
       try {
@@ -289,10 +417,16 @@ BSX.client = (() => {
       e.detail = detail;
       throw e;
     }
+    const ctype = res.headers ? (res.headers.get('content-type') ?? res.headers.get('Content-Type')) : null;
+    if (ctype != null && /text\/html/i.test(ctype)) {
+      forget();
+      throw new ApiError(401, path);
+    }
     return res;
   }
 
   const clear = () => {
+    generation++;
     pages.clear();
     cache.clear();
     bypass = true;

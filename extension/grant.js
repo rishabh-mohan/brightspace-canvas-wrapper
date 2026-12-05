@@ -16,7 +16,7 @@ document.querySelector('h1').textContent = document.title;
 document.getElementById('why').textContent = notify
   ? 'Reminders show a notification from your browser before work is due. Nothing is sent anywhere.'
   : ed
-  ? 'The Ed reader needs this extension to be allowed on edstem.org. It only reads your Ed course list and course lessons, with the API token you gave it, and changes nothing there.'
+  ? 'The Ed reader needs this extension to be allowed on edstem.org. It only reads your Ed course list, lessons, announcements/threads, and diagnostic inspection details (when checking Ed), with the API token you gave it, and changes nothing there.'
   : edf
   ? 'The Edfinity reader needs this extension to be allowed on edfinity.com. It only reads your Edfinity course list and assignments (due dates and scores), with your own sign-in, and changes nothing there.'
   : 'The Gradescope reader needs this extension to be allowed on gradescope.com. It only reads your Gradescope account page and course pages, with your own sign-in, and changes nothing there.';

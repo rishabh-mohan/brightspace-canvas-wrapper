@@ -3,7 +3,7 @@
   "name": "Brightspace Canvas Wrapper",
   "version": "1.7.0",
   "description": "A Canvas-style view of Brightspace, with file submission: dashboard, calendar, and per-course home, modules, assignments, quizzes, discussions, grades, announcements, files, syllabus and people.",
-  "permissions": ["activeTab", "scripting", "storage", "alarms"],
+  "permissions": ["activeTab", "scripting", "storage", "unlimitedStorage", "alarms"],
   "optional_permissions": ["notifications"],
   "host_permissions": ["https://*.brightspace.com/*", "https://www.gradescope.com/*"],
   "optional_host_permissions": ["https://*.edstem.org/*", "https://edfinity.com/*"],
@@ -45,7 +45,7 @@
       "run_at": "document_idle"
     }
   ],
-  "web_accessible_resources": [{ "resources": ["fonts/*.woff2", "ocr/*", "vendor/pdfjs/*", "vendor/tesseract/*"], "matches": ["https://*.brightspace.com/*"] }],
+  "web_accessible_resources": [{ "resources": ["fonts/*.woff2", "ocr/ocr.html"], "matches": ["https://*.brightspace.com/*"] }],
   "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" },
   "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "96": "icons/icon-96.png", "128": "icons/icon-128.png" },
   "action": { "default_title": "Run Brightspace access probe", "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" } },

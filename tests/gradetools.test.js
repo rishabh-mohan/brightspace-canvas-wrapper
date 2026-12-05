@@ -178,9 +178,12 @@ near(percent(data.estimate(wtd, new Map(), { allItems: wiAll })), 78, 'What-If o
 assert.ok(percent(data.estimate(wtd, new Map(), { allItems: true })) < 78, 'blanks as 0 would lower it');
 // One typed ungraded score counts, even with graded-only: 36 + (70 + 90) / 200 × 60 = 84.
 near(percent(data.estimate(wtd, new Map([[22, 90]]), { allItems: wiAll })), 84, 'a typed ungraded score counts');
-// Drop rules: the blank quiz is dropped first, as Brightspace does: (4 + 8 + 80) / 120.
-near(percent(data.estimate(drop, new Map(), { allItems: wiAll })), (92 / 120) * 100, 'blank quiz dropped first');
-assert.deepStrictEqual([...data.dropped(drop, new Map(), { allItems: wiAll })], [3]);
+// Drop rules: with graded-only (allItems: false), the lowest graded quiz (4/10) is dropped: (8 + 80) / 110.
+near(percent(data.estimate(drop, new Map(), { allItems: wiAll })), (88 / 110) * 100, 'lowest graded quiz dropped');
+assert.deepStrictEqual([...data.dropped(drop, new Map(), { allItems: wiAll })], [1]);
+// With allItems: true, the blank quiz counts as 0 and is dropped first: (4 + 8 + 80) / 120.
+near(percent(data.estimate(drop, new Map(), { allItems: true })), (92 / 120) * 100, 'blank quiz dropped when counted as 0');
+assert.deepStrictEqual([...data.dropped(drop, new Map(), { allItems: true })], [3]);
 // Typed in at 10 it counts, and the 4/10 is dropped instead: (8 + 10 + 80) / 120.
 near(percent(data.estimate(drop, new Map([[3, 10]]), { allItems: wiAll })), (98 / 120) * 100, 'typed quiz counts');
 assert.deepStrictEqual([...data.dropped(drop, new Map([[3, 10]]), { allItems: wiAll })], [1]);
@@ -215,9 +218,9 @@ near(percent(data.estimate(wBonus, new Map([[5, 10]]))), 82, 'weighted: full mar
 const wInside = { system: 'Weighted', groups: [exams([item(12, 'Bonus quiz', 10, null, { bonus: true, weight: 10, group_weight: 100, distribution: 0 })])] };
 near(percent(data.estimate(wInside)), 80, 'weighted, bonus in a category: blank adds nothing');
 near(percent(data.estimate(wInside, new Map([[12, 10]]))), 90, 'weighted, bonus in a category: full marks add 10% of the category');
-// A weighted category of only bonus items is still left out (how its weight applies is unknown).
+// A weighted category of only bonus items adds its earned weight unscaled on top of the total.
 const wCat = { system: 'Weighted', groups: [exams(), { id: 2, name: 'Extra', weight: 5, items: [item(6, 'EC', 10, null, { bonus: true, weight: 100, group_weight: 5, distribution: 0 })] }] };
-near(percent(data.estimate(wCat, new Map([[6, 10]]))), 80, 'weighted bonus-only category: left out');
+near(percent(data.estimate(wCat, new Map([[6, 10]]))), 85, 'weighted bonus-only category: adds earned weight');
 
 // Scales: the course's letter scheme when readable, else the common cut-offs.
 const stat = T.gradeScale({ name: 'STAT 350 letter grades', ranges: [{ symbol: 'A', start: 90 }, { symbol: 'B+', start: 87 }, { symbol: 'B', start: 80 }, { symbol: 'C+', start: 77 }, { symbol: 'C', start: 70 }, { symbol: 'D', start: 60 }, { symbol: 'F', start: 0 }] });

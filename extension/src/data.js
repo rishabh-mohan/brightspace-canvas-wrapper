@@ -76,6 +76,18 @@ BSX.data = (() => {
       );
   }
 
+  // The courses lists are built from: this term's (without any, pinned ones; without those,
+  // everything), or every course with `all`. Courses the student hid never count.
+  function pickCourses(courseList, { all = false, hidden = [] } = {}) {
+    const out = new Set(hidden.map(String));
+    const shown = courseList.filter((c) => !out.has(String(c.id)));
+    if (all) return shown;
+    const term = shown.filter((c) => c.current_term);
+    if (term.length) return term;
+    const pinned = shown.filter((c) => c.pinned);
+    return pinned.length ? pinned : shown;
+  }
+
   // The organisation's own org unit id, which Brightspace-wide tools such as Email hang off.
   async function orgId() {
     const items = await client.lpBookmarked('enrollments/myenrollments/');
@@ -117,6 +129,15 @@ BSX.data = (() => {
     const g = toValue(v);
     return g && g.score != null ? g : null;
   };
+
+  // When the newest real grade item (types 1-4, not a category total or calculated row) was
+  // graded: an ISO date, or null. From grade values already read for Grades and Recent Feedback.
+  const newestGraded = (values) =>
+    (values || []).reduce((m, v) => {
+      const real = (v.GradeObjectType == null || v.GradeObjectType <= 4) && (v.PointsNumerator != null || v.DisplayedGrade);
+      return real && v.LastModified && (!m || Date.parse(v.LastModified) > Date.parse(m)) ? v.LastModified : m;
+    }, null);
+  const lastGraded = async (ou) => newestGraded(await gradeValues(ou));
 
   // ---- assignments, quizzes, discussions -----------------------------------
   // Dropbox SubmissionType: 0 file, 1 text, 2 on paper, 3 observed in person, 4 file or text.
@@ -354,7 +375,7 @@ BSX.data = (() => {
     return { known: true, attempts_used: finished.length, in_progress: mine.length - finished.length };
   }
 
-  // Where the attempts list is refused to students (as at Purdue), Brightspace's own quiz
+  // Where the attempts list is refused to students (as at some schools), Brightspace's own quiz
   // summary page still states the attempts allowed, completed and remaining. Read that
   // page's text; opening it does not start an attempt.
   function parseQuizSummary(html) {
@@ -389,8 +410,11 @@ BSX.data = (() => {
     return parseQuizSummary(html);
   }
 
-  async function quiz(ou, quizId) {
-    const [qs, values, attempts] = await Promise.all([quizList(ou), gradeValues(ou), quiet(quizAttempts(ou, quizId), { known: false, attempts_used: 0 })]);
+  // `attempts: false` skips the attempt count, which costs two live requests (the attempts list,
+  // then Brightspace's summary page) that are never kept; deep search does not need it.
+  async function quiz(ou, quizId, { attempts: withAttempts = true } = {}) {
+    const unknown = { known: false, attempts_used: 0 };
+    const [qs, values, attempts] = await Promise.all([quizList(ou), gradeValues(ou), withAttempts ? quiet(quizAttempts(ou, quizId), unknown) : unknown]);
     const q = qs.find((x) => sameId(x.QuizId, quizId));
     if (!q) return null;
     const v = values.find((x) => sameId(x.GradeObjectIdentifier, q.GradeItemId));
@@ -437,9 +461,10 @@ BSX.data = (() => {
 
   // One discussion topic with its posts.
   async function discussion(ou, topicId) {
+    const whoami = client.lp('users/whoami').catch(() => null); // asked alongside the topic list
     const t = (await topicList(ou)).find((x) => sameId(x.TopicId, topicId));
     if (!t) return null;
-    const [raw, who] = await Promise.all([topicPosts(ou, t.ForumId, t.TopicId), client.lp('users/whoami').catch(() => null)]);
+    const [raw, who] = await Promise.all([topicPosts(ou, t.ForumId, t.TopicId), whoami]);
     const posts = raw
       .filter((p) => !p.IsDeleted)
       .map((p) => ({
@@ -462,6 +487,8 @@ BSX.data = (() => {
       posts,
     };
   }
+  // How many of a topic's posts (from discussion()) the student has not read; their own don't count.
+  const unreadPosts = (posts) => (posts || []).filter((p) => p.unread && !p.mine).length;
 
   // ---- to-do, planner, feedback --------------------------------------------
   const perCourse = async (courseList, fn) =>
@@ -716,7 +743,8 @@ BSX.data = (() => {
       groups.set(c.Id, g);
     }
     // null_is_zero: the course counts an empty grade as 0 (Brightspace's "treat ungraded as 0").
-    const result = { system: setup?.GradingSystem || null, null_is_zero: Boolean(setup?.IsNullGradeZero), final: toValue(final) || null, estimate: null, groups: [...groups.values()] };
+    // scheme_id: the course's grade scheme, for gradeScheme(). last_graded: see newestGraded.
+    const result = { system: setup?.GradingSystem || null, null_is_zero: Boolean(setup?.IsNullGradeZero), final: toValue(final) || null, estimate: null, groups: [...groups.values()], scheme_id: setup?.DefaultGradeSchemeId ?? null, last_graded: newestGraded(values) };
     result.estimate = estimate(result);
     return result;
   }
@@ -1017,6 +1045,13 @@ BSX.data = (() => {
   // points, points_possible, computed }).
   const groupResults = (g, overrides = new Map(), opts = {}) => tally(g, overrides, opts).groups;
 
+  // estimate(), dropInfo() and groupResults() from one tally, for a What-If redraw that needs
+  // all three: { estimate, dropped, marked, groups }.
+  function results(g, overrides = new Map(), opts = {}) {
+    const t = tally(g, overrides, opts);
+    return { estimate: t.possible > 0 ? { score: t.score, points_possible: t.possible } : null, dropped: t.dropped, marked: t.marked, groups: t.groups };
+  }
+
   // A category's drop rule in words, e.g. "lowest 2 dropped".
   const dropRule = (group) => [group.drop_lowest ? `lowest ${group.drop_lowest} dropped` : null, group.drop_highest ? `highest ${group.drop_highest} dropped` : null].filter(Boolean).join(', ');
 
@@ -1029,12 +1064,32 @@ BSX.data = (() => {
             course_id: c.id,
             final: g.final,
             estimate: g.null_is_zero ? estimate(g, new Map(), { allItems: true }) : g.estimate,
+            last_graded: g.last_graded,
+            scheme_id: g.scheme_id,
           })),
-          { course_id: c.id, final: null, estimate: null }
+          { course_id: c.id, final: null, estimate: null, last_graded: null }
         )
       )
     );
   }
+
+  // A course's grade scheme (letter cut-offs), when students may read it: { name, ranges:
+  // [{ symbol, start }] } with the highest start first, or null. Asked only when wanted (the
+  // final-grade solver), not with grades(), so it adds no request to an ordinary page.
+  const schemesSeen = new Map(); // `${ou}/${id}` -> the answer, for knownScheme
+  async function gradeScheme(ou, id) {
+    if (id == null) return null;
+    const s = await soft(client.le(`${ou}/grades/schemes/${id}`), null).catch(() => null);
+    const ranges = (s && Array.isArray(s.Ranges) ? s.Ranges : [])
+      .filter((r) => r && r.Symbol != null && String(r.Symbol).trim() && Number.isFinite(Number(r.PercentStart)))
+      .map((r) => ({ symbol: String(r.Symbol).trim(), start: Number(r.PercentStart) }))
+      .sort((a, b) => b.start - a.start);
+    const out = ranges.length >= 2 ? { name: s.Name || '', ranges } : null;
+    schemesSeen.set(`${ou}/${id}`, out);
+    return out;
+  }
+  // A scheme gradeScheme() has already read on this page (null or undefined otherwise); never asks.
+  const knownScheme = (ou, id) => (id == null ? null : schemesSeen.get(`${ou}/${id}`) ?? null);
 
   // ---- announcements -------------------------------------------------------
   async function announcements(ou) {
@@ -1107,6 +1162,8 @@ BSX.data = (() => {
               type: topicType(t),
               unread: Boolean(t.Unread),
               locked: Boolean(t.IsLocked),
+              exempt: Boolean(t.IsExempt),
+              due_at: t.DueDate || t.DueDateTime || null,
               updated_at: t.LastModifiedDate || null,
               url: t.Url || '', // a link's address, a tool's launch address, or a file's path
               file_url: `${topicBase}/${t.TopicId}/file?stream=true`, // the file itself, shown inline
@@ -1135,6 +1192,17 @@ BSX.data = (() => {
   // Gradescope, publisher homework sites and the like: found as LTI links in Content.
   const externalTools = (ou) => itemsOfType(ou, 'External tool');
   const files = (ou) => itemsOfType(ou, 'File');
+
+  // Readings and pages with no due date that the student has not opened yet (Brightspace's
+  // own Unread mark on each topic), for To Do's "No due date" group. Graded work has its own
+  // dates and lists, so it is left out, as are locked, exempt and module-text items.
+  const UNDATED_SKIP = new Set(['Assignment', 'Quiz', 'Discussion', 'External tool', 'Module overview']);
+  const undatedFrom = (mods) =>
+    (mods || []).flatMap((m) => (m.locked ? [] : m.items
+      .filter((i) => i.unread && !i.due_at && !i.locked && !i.exempt && !UNDATED_SKIP.has(i.type))
+      .map((i) => ({ kind: 'content', source_id: i.id, name: i.title, type: i.type, module: m.name, html_url: i.html_url, due_at: null }))));
+  // Read from the content tree modules() already asks for (one cached request per course).
+  const undated = (courseList) => perCourse(courseList, async (c) => undatedFrom(await modules(c.id)));
 
   // Links on the course's own Brightspace home page (its navigation bar and menus), for
   // tools the API does not list, such as Simple Syllabus or the notification settings.
@@ -1169,7 +1237,7 @@ BSX.data = (() => {
     return out;
   }
 
-  // The course's syllabus tool (Purdue uses Simple Syllabus): a Content link or tool named
+  // The course's syllabus tool (for example Simple Syllabus): a Content link or tool named
   // "syllabus" first, then the course navigation bar.
   async function syllabusLink(ou) {
     const items = (await modules(ou)).flatMap((m) => m.items).filter((i) => /syllabus/i.test(i.title) && (i.type === 'External tool' || i.type === 'Link'));
@@ -1303,10 +1371,10 @@ BSX.data = (() => {
   }
 
   return {
-    courses, orgId, me, updates,
-    assignments, assignmentGroups, assignment, submission, canSubmit, submit, quiz, quizAttempts, parseQuizSummary, discussions, discussion, post,
-    todo, planner, tasks, overdue, recentFeedback,
-    grades, withWhatIf, estimate, dropped, dropInfo, groupResults, dropRule, estimable, whyNot, courseTotals,
+    courses, pickCourses, orgId, me, updates,
+    assignments, assignmentGroups, assignment, submission, canSubmit, submit, quiz, quizAttempts, parseQuizSummary, discussions, discussion, unreadPosts, post,
+    todo, planner, tasks, overdue, recentFeedback, undated, undatedFrom,
+    grades, withWhatIf, estimate, dropped, dropInfo, groupResults, results, dropRule, estimable, whyNot, courseTotals, gradeScheme, knownScheme, lastGraded, newestGraded,
     announcements, recentAnnouncements,
     modules, externalTools, files, syllabus, syllabusLink, notificationsLink, homeLinks, courseTools, people, groups,
     calendar,

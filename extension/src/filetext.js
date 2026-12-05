@@ -30,7 +30,7 @@ BSX.filetext = (() => {
 
   let gen = 0;
   let resetGen = 0;
-  let currentAbort = null;
+  const activeAborts = new Set();
 
   let saved = new Map(); // key -> { at, text, ocr }
   const ready = (async () => {
@@ -67,19 +67,29 @@ BSX.filetext = (() => {
     }
   }
   let saveTimer = null;
-  function persist() {
-    const myReset = resetGen;
+  let saveAt = 0;
+  function write(myReset = resetGen) {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      flush(myReset);
-    }, 1000);
+    saveTimer = null;
+    saveAt = 0;
+    flush(myReset);
   }
+  // Writes all kept text (up to MAX_TOTAL characters) in one go, so while files are being read
+  // a write happens at most every `delay` ms instead of after each file.
+  function persist(delay = 1000) {
+    const myReset = resetGen;
+    if (saveTimer && saveAt <= Date.now() + delay) return; // a write due sooner saves this change too
+    clearTimeout(saveTimer);
+    saveAt = Date.now() + delay;
+    saveTimer = setTimeout(() => write(myReset), delay);
+  }
+  // Leaving the page: write what is waiting now, so text read in the last few seconds is kept.
+  if (typeof addEventListener === 'function') addEventListener('pagehide', () => saveTimer && write());
   function remember(course, item, entry) {
     const prefix = `${course}:${item.id}:`;
     for (const k of saved.keys()) if (k.startsWith(prefix)) saved.delete(k); // older versions of the file
     saved.set(keyOf(course, item), { at: Date.now(), ...entry });
-    persist();
+    persist(10e3);
   }
 
   // ---- the reader frame ----------------------------------------------------------
@@ -189,7 +199,7 @@ BSX.filetext = (() => {
   async function download(url, myGen) {
     if (myGen !== gen) throw err('Cancelled.', { cancelled: true });
     const ac = typeof AbortController === 'function' ? new AbortController() : null;
-    if (ac) currentAbort = ac;
+    if (ac) activeAborts.add(ac);
     let timedOut = false;
     const timer = ac ? setTimeout(() => { timedOut = true; ac.abort(); }, DOWNLOAD_TIMEOUT) : null;
     try {
@@ -219,7 +229,7 @@ BSX.filetext = (() => {
       throw e;
     } finally {
       clearTimeout(timer);
-      if (ac && currentAbort === ac) currentAbort = null;
+      if (ac) activeAborts.delete(ac);
     }
   }
 
@@ -243,12 +253,24 @@ BSX.filetext = (() => {
     let run;
     let done = false;
     run = (async () => {
+      // The next file downloads while this one is read (OCR is slow), so the two overlap.
+      let ahead = null; // { item, bytes: Promise }
+      const fetchAhead = (i) => {
+        const next = todo[i];
+        if (!next || myGen !== gen || saved.has(keyOf(next.course, next.item))) return null;
+        const bytes = download(next.item.file_url, myGen);
+        bytes.catch(() => {}); // handled when its turn comes (or dropped if the run stops)
+        return { item: next.item, bytes };
+      };
+      let wroteAny = false;
       try {
         let n = 0;
-        for (const { course, item } of todo) {
+        for (const [i, { course, item }] of todo.entries()) {
           if (myGen !== gen) return;
           onProgress(n++, todo.length, item);
           if (myGen !== gen) return;
+          const pending = ahead && ahead.item === item ? ahead.bytes : null;
+          ahead = null;
           const existing = saved.get(keyOf(course, item));
           if (existing) {
             if (myGen === gen) onEach(course, item, existing.text);
@@ -257,7 +279,9 @@ BSX.filetext = (() => {
           const { kind, mime } = kindOf(item);
           let entry;
           try {
-            const bytes = await download(item.file_url, myGen);
+            const bytesP = pending || download(item.file_url, myGen);
+            ahead = fetchAhead(i + 1);
+            const bytes = await bytesP;
             if (myGen !== gen) return;
             const r = await read(bytes, kind, mime, myGen);
             if (myGen !== gen) return;
@@ -270,12 +294,14 @@ BSX.filetext = (() => {
           }
           if (myGen !== gen) return;
           remember(course, item, entry);
+          wroteAny = true;
           if (myGen !== gen) return;
           onEach(course, item, entry.text);
         }
         if (myGen !== gen) return;
         onProgress(todo.length, todo.length, null);
       } finally {
+        if (wroteAny && myGen === gen) persist(1000); // save what was read soon after the run, not up to 10 s later
         done = true;
         if (running === run) running = null;
       }
@@ -294,11 +320,10 @@ BSX.filetext = (() => {
   // Cancel any in-flight download or read and tear down the reader iframe.
   function stop() {
     gen++;
-    if (currentAbort) {
-      const ac = currentAbort;
-      currentAbort = null;
+    for (const ac of activeAborts) {
       try { ac.abort(); } catch {}
     }
+    activeAborts.clear();
     for (const w of waiting.values()) {
       clearTimeout(w.timer);
       w.fail(err('Cancelled.', { cancelled: true }));
@@ -314,6 +339,7 @@ BSX.filetext = (() => {
     saved = new Map();
     clearTimeout(saveTimer);
     saveTimer = null;
+    saveAt = 0;
     if (store) {
       try {
         Promise.resolve(store.set({ [KEY]: {} })).catch(() => {});

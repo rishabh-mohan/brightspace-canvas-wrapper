@@ -84,7 +84,12 @@
   // Work due from now through `days` ahead, soonest first: what an empty search shows.
   function upcoming(index, now = Date.now(), days = 14) {
     const until = now + days * 864e5;
-    return index.filter((r) => r.due && Date.parse(r.due) >= now && Date.parse(r.due) <= until).sort((a, b) => Date.parse(a.due) - Date.parse(b.due));
+    // Each date is parsed once (the list is redrawn on every key press).
+    return index
+      .map((r) => [r, r.due ? Date.parse(r.due) : NaN])
+      .filter(([, t]) => t >= now && t <= until)
+      .sort((a, b) => a[1] - b[1])
+      .map(([r]) => r);
   }
 
   const api = { make, snippet, upcoming };

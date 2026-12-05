@@ -77,6 +77,15 @@ liveItem.body = '';
 assert.deepStrictEqual(liveSearch('eigenvalue'), []);
 // Extended-search operators typed by accident do not break the search.
 assert.doesNotThrow(() => search('!quiz | "2'));
+// Text read after the searcher was made (or dropped again) is searched as it is now.
+const later = [{ title: 'Scan.png', where: 'CS 18000', kind: 'File', text: 'Scan.png', body: '' }];
+const laterSearch = S.make(later);
+assert.deepStrictEqual(laterSearch('Dijkstra').map((r) => r.title), []);
+later[0].body = 'Notes on DIJKSTRA shortest paths.';
+assert.deepStrictEqual(laterSearch('dijkstra').map((r) => r.title), ['Scan.png']);
+assert.ok(laterSearch('dijkstra')[0].snippet.includes('DIJKSTRA'));
+later[0].body = '';
+assert.deepStrictEqual(laterSearch('dijkstra').map((r) => r.title), []);
 
 // Snippets: cut around the first match, with … where text was left out.
 const long = `${'a '.repeat(200)}the needle is here${' b'.repeat(200)}`;
@@ -326,7 +335,7 @@ assert.strictEqual(kind({ url: '', title: 'diagram.webp' }), 'image');
     while (!releaseRead) await new Promise((r) => setImmediate(r));
     assert.strictEqual(h.ft.textOf(2, f1), 'Saved text');
     assert.strictEqual(sets.length, 0, 'normal persist is debounced');
-    const pendingPersist = h.timers.filter((t) => t.ms === 1000 && !t.cleared);
+    const pendingPersist = h.timers.filter((t) => t.ms === 10000 && !t.cleared);
     assert.strictEqual(pendingPersist.length, 1);
 
     h.ft.forget();

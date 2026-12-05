@@ -84,6 +84,7 @@ async function pdfText(bytes) {
             await page.render({ canvasContext: canvas.getContext('2d'), viewport, intent: 'print' }).promise;
             if (closing) throw new Error('Reader closed.');
             text = tidy(await ocr(canvas));
+            canvas.width = canvas.height = 0; // frees the page image now rather than at the next GC
           }
           const best = text.length > layer.length ? text : layer;
           if (best) pages.push(best);
@@ -114,7 +115,11 @@ async function imageText(bytes, type) {
   } finally {
     bitmap.close();
   }
-  return { text: tidy(await ocr(canvas)), pages: 1, ocr: true };
+  try {
+    return { text: tidy(await ocr(canvas)), pages: 1, ocr: true };
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
 }
 
 function close() {

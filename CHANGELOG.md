@@ -2,6 +2,11 @@
 
 All changes after **1.4.0** (`762f3f8`) through **1.5.24** (`40c275d`), newest first. Includes every intervening commit, including changes without a version bump, diagnostics, tests, packaging and documentation. Reverted behavior is retained here as release history. Version 1.4.0 itself is the baseline and is not included.
 
+## 1.7.1
+
+- Fixed for the Chrome Web Store's remotely hosted code rule: the bundled Tesseract.js files no longer contain their default jsDelivr (CDN) addresses, which now name the bundled files. The extension never used those defaults, so image and scanned PDF search works as before.
+- Added `tests/remote-code.test.js`, which fails if a CDN address appears in the package.
+
 ## 1.7.0
 
 - Added **module reordering**: a module's three-dot menu has Move up, Move down, Move to top and Move to bottom (the menu shows only when a move applies); sub-modules move within their parent, Pinned stays first. The order is saved per course (`settings.moduleOrder`) and used on Home and Modules, with **Reset module order** under the list; modules added later keep their place after the module they follow in Brightspace. Previous/Next keep Brightspace's order.
@@ -45,7 +50,7 @@ All changes after **1.4.0** (`762f3f8`) through **1.5.24** (`40c275d`), newest f
 - Results are ranked with Fuse.js: small typos are forgiven and titles come first; matches that only work by forgiving typos rank after results with every word as typed.
 - With nothing typed, search lists work due in the next two weeks.
 - New, off until turned on (Account, or the bottom of the search box): **Search inside files** reads course PDFs' text, and scanned PDFs and images with OCR (Tesseract), on the student's computer. The text is kept so each file is read once, and cleared when turned off or on signing out.
-- Bundled unmodified: Fuse.js 7.0.0, pdf.js 4.10.38, Tesseract.js 5.1.1 with tesseract.js-core 5.1.1 and English data (Apache 2.0).
+- Bundled unmodified: Fuse.js 7.0.0, pdf.js 4.10.38, Tesseract.js 5.1.1 (CDN defaults replaced with local paths since 1.7.1) with tesseract.js-core 5.1.1 and English data (Apache 2.0).
 
 ## 1.5.24 — `40c275d`
 

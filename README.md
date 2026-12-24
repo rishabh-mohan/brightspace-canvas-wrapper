@@ -140,6 +140,7 @@ node tools/dev-server.js           # made-up Brightspace, Gradescope, Ed and Edf
 node tests/data.test.js            # data-layer tests against a stubbed Brightspace
 node tests/search.test.js          # search ranking and which files can be read
 node tests/filetext.test.js        # search inside files: storage writes and download/OCR overlap
+node tests/remote-code.test.js     # no remotely hosted code (CDN URLs) in the package
 node tests/gradetools.test.js      # "What do I need?" solver and "last grade posted"
 node tests/gpa.test.js             # Semester GPA calculator
 node tests/ics.test.js             # calendar export (.ics)

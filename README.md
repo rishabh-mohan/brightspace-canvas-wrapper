@@ -147,6 +147,8 @@ node tests/reminders.test.js       # reminder scheduling (background)
 node tests/notices.test.js         # Alerts list and notification mutes
 node tests/discussions.test.js     # unread discussion posts against the fake site
 node tests/whatsnew.test.js        # What's New snapshots and changes
+node tests/warmup.test.js          # preloading: request priority, Refresh, every course saved
+node tools/bench-warmup.js 200 500 0 knee=16   # preload time against the fake site with network delay
 node tests/zip.test.js             # Download all zip writer (also extracts a sample with PowerShell Expand-Archive when it is there)
 node tests/modules-order.test.js   # the student's own module order
 node tests/edfinity.test.js        # Edfinity reader: page data, course matching, grade states, background reads

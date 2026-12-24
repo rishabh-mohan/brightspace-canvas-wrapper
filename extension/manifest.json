@@ -34,7 +34,8 @@
         "src/ics.js",
         "src/reminders.js",
         "src/notices.js",
-        "src/ui-calendar.js"
+        "src/ui-calendar.js",
+        "src/warmup.js"
       ],
       "run_at": "document_start"
     },

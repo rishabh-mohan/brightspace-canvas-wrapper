@@ -470,12 +470,17 @@ const assert = require('assert');
   assert.ok(written && written[savedKey].entries['/d2l/api/lp/1.64/users/whoami'].json.includes('"A"'), 'real answer saved for next time');
   assert.ok(written[savedKey].entries['/d2l/api/versions/'], 'an unchanged answer stays saved');
   assert.strictEqual(written[savedKey].userId, '42', 'userId persisted alongside entries');
+  // A quiz summary page's attempt count is saved too, so it is not fetched again on every visit.
+  const qs = await ctx2.BSX.data.quizAttempts(10, 7);
+  assert.strictEqual(qs.attempts_used, 1);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.strictEqual(JSON.parse(written[savedKey].entries['keep:quizsum:10:7'].json).attempts_used, 1, 'quiz summary kept');
   // Signing out drops the saved answers, the What's New snapshots, the reminder hand-off and
   // what the Edfinity reader kept.
   let removed = null;
   ctx2.chrome.storage.local.remove = async (keys) => (removed = keys);
   ctx2.BSX.client.forget();
-  assert.deepStrictEqual([...removed], ['bsxSeen:x.brightspace.com', 'bsxDeadlines', 'bsxNotified', 'bsxNotifyUrls', 'bsxEdfinity', 'bsxRead:x.brightspace.com']);
+  assert.deepStrictEqual([...removed], ['bsxSeen:x.brightspace.com', 'bsxDeadlines', 'bsxNotified', 'bsxNotifyUrls', 'bsxEdfinity', 'bsxRead:x.brightspace.com', 'bsxWarm:x.brightspace.com']);
   await new Promise((r) => setTimeout(r, 1100));
   assert.deepStrictEqual(Object.keys(written[savedKey].entries), [], 'saved answers cleared');
 

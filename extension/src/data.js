@@ -1,8 +1,9 @@
 // Layer 2: adapters. Turn Brightspace responses into Canvas-shaped objects.
 // Field names follow the Canvas API (course_code, due_at, points_possible, html_url).
 // html_url always points at the original Brightspace page for the item.
-BSX.data = (() => {
-  const { client } = BSX;
+// Built by BSX.makeData(client): BSX.data reads for the page being shown; preloading
+// (warmup.js) builds a second copy on client.background, sharing the same cache.
+BSX.makeData = (client) => {
   const DAY = 864e5;
 
   // A tool that is switched off, not permitted or broken counts as empty, not as a failure.
@@ -405,10 +406,14 @@ BSX.data = (() => {
     };
   }
 
-  async function quizSummary(ou, quizId) {
-    const html = await quiet(soft(client.page(`/d2l/lms/quizzing/user/quiz_summary.d2l?qi=${encodeURIComponent(quizId)}&ou=${encodeURIComponent(ou)}`), ''), '');
-    return parseQuizSummary(html);
-  }
+  // Kept in the saved cache like other page facts, so the Tasks panel and quiz pages show the
+  // count at once instead of fetching a whole Brightspace page per quiz on every visit. Only
+  // refusals (non-401/429 HTTP errors) are kept as "unknown"; network errors and throttling
+  // reject, so a passing failure is not saved for a week.
+  const quizSummary = (ou, quizId) =>
+    quiet(client.keep(`quizsum:${ou}:${quizId}`, async () =>
+      parseQuizSummary(await soft(client.page(`/d2l/lms/quizzing/user/quiz_summary.d2l?qi=${encodeURIComponent(quizId)}&ou=${encodeURIComponent(ou)}`), ''))),
+    { known: false, attempts_used: 0, in_progress: 0 });
 
   // `attempts: false` skips the attempt count, which costs two live requests (the attempts list,
   // then Brightspace's summary page) that are never kept; deep search does not need it.
@@ -1379,4 +1384,5 @@ BSX.data = (() => {
     modules, externalTools, files, syllabus, syllabusLink, notificationsLink, homeLinks, courseTools, people, groups,
     calendar,
   };
-})();
+};
+BSX.data = BSX.makeData(BSX.client);

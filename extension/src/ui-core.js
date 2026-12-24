@@ -34,9 +34,12 @@ BSX.ui = (() => {
 
   // Every other Brightspace page opens inside the wrapper, in a frame under Canvas's
   // navigation (see the "open" view). The page arriving here is stopped before it loads,
-  // so it is fetched once, by the frame. Sign-in pages, quiz attempts in progress, and a
-  // page the student asked to see without the wrapper are left as they are.
+  // so it is fetched once, by the frame. Sign-in pages, quiz pages (opened in their own tab,
+  // see QUIZ_PAGE), and a page the student asked to see without the wrapper are left as they are.
   const RAW = /^\/d2l\/(login|logout|lp\/auth\/|api\/|lms\/quizzing\/user\/attempt\/)/i;
+  // Brightspace's pages for taking a quiz (the summary with Start Quiz, and the attempt itself)
+  // open in a new tab, so a timed attempt never shares a tab with the wrapper.
+  const QUIZ_PAGE = /^\/d2l\/lms\/quizzing\/user\/(quiz_summary\.d2l|attempt\/)/i;
   const here = location.pathname + location.search;
   // Switched off with the Brightspace button: this tab stays on plain Brightspace, page after
   // page, until the student picks "Canvas view" again.
@@ -45,7 +48,7 @@ BSX.ui = (() => {
     offMode = sessionStorage.getItem('bsx.off') === '1';
   } catch {}
   if (offMode && entry && location.hash !== '#brightspace') history.replaceState(null, '', `${here}#brightspace`);
-  if (!entry && location.pathname.startsWith('/d2l/') && !RAW.test(location.pathname) && !offMode && location.hash !== '#brightspace') {
+  if (!entry && location.pathname.startsWith('/d2l/') && !RAW.test(location.pathname) && !QUIZ_PAGE.test(location.pathname) && !offMode && location.hash !== '#brightspace') {
     // Go to the wrapper's own address with this page in its frame. (A browser will not load a
     // frame at the same address as the page around it, so the wrapper cannot stay here.)
     location.replace(`/d2l/home#/open?u=${encodeURIComponent(here)}`);
@@ -249,6 +252,7 @@ BSX.ui = (() => {
         if (Array.isArray(saved.calHidden)) settings.calHidden = saved.calHidden.map(Number);
         if (Array.isArray(saved.hiddenCourses)) settings.hiddenCourses = saved.hiddenCourses.map(Number).filter((n) => !Number.isNaN(n));
         if (typeof saved.undated === 'boolean') settings.undated = saved.undated;
+        if (typeof saved.preload === 'boolean') settings.preload = saved.preload;
         if (['date', 'type'].includes(saved.asgBy)) settings.asgBy = saved.asgBy;
         if (Array.isArray(saved.todos)) settings.todos = saved.todos.filter((t) => t && typeof t.title === 'string' && t.id != null);
         if (saved.done && typeof saved.done === 'object') settings.done = { ...saved.done };
@@ -728,6 +732,7 @@ BSX.ui = (() => {
     if (BSX.edfinity) BSX.edfinity.clear();
     workRuns.clear(); // a run begun before Refresh would hand back the old answers
     render();
+    if (BSX.warmup) BSX.warmup.start({ force: true }); // read everything again, behind the page
   };
   // The Edfinity reader on or off. On asks for edfinity.com access (on an extension page) when
   // the browser has not allowed it yet; off deletes everything the reader kept.
@@ -785,9 +790,29 @@ BSX.ui = (() => {
     openRaw(target);
   };
 
+  // A plain click on a link to a quiz page (see QUIZ_PAGE) opens it in a new tab: the link is
+  // given target=_blank before the browser follows it. Returns true when it did.
+  function quizInNewTab(ev, base) {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return false;
+    const a = ev.composedPath().find((el) => el && el.tagName === 'A');
+    if (!a || !a.href || a.hasAttribute('download')) return false;
+    let u;
+    try {
+      u = new URL(a.href, base);
+    } catch {
+      return false;
+    }
+    if (u.origin !== location.origin || !QUIZ_PAGE.test(u.pathname)) return false;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    return true;
+  }
+
   // Brightspace links clicked inside the wrapper open in the wrapper's frame view instead of
-  // leaving it. Downloads, API files and links meant for a new tab are left alone.
+  // leaving it. Quiz pages open in a new tab. Downloads, API files and links meant for a new
+  // tab are left alone.
   function interceptLinks(ev) {
+    if (quizInNewTab(ev, location.href)) return;
     if (ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     const a = ev.composedPath().find((el) => el && el.tagName === 'A');
     if (!a || !a.href || a.target === '_blank' || a.hasAttribute('download')) return;
@@ -825,6 +850,17 @@ BSX.ui = (() => {
       } catch {
         return; // another site (a tool or the sign-in page): leave it be
       }
+      // A quiz's summary page reached inside the frame (a link Brightspace opens by script):
+      // show the wrapper's page for the quiz instead, whose Take the Quiz button opens a new
+      // tab. No tab is opened here, without a click: a blocked or doubled pop-up could leave
+      // a timed attempt open twice. An attempt that starts in the frame still takes over this tab.
+      if (/^\/d2l\/lms\/quizzing\/user\/quiz_summary\.d2l$/i.test(f.contentWindow.location.pathname)) {
+        const q = new URLSearchParams(f.contentWindow.location.search);
+        if (q.get('ou') && q.get('qi')) {
+          location.hash = courseHref(q.get('ou'), 'quizzes', q.get('qi'));
+          return;
+        }
+      }
       if (RAW.test(path)) return location.assign(path); // sign-in, quiz attempt, or other raw page: open at the top
       const target = detectEntry(f.contentWindow.location.pathname, f.contentWindow.location.search);
       if (target && path !== r.u) return location.assign(path); // a page the wrapper replaces
@@ -832,6 +868,11 @@ BSX.ui = (() => {
       const t = (doc.title || '').replace(/\s*-\s*[^-]*$/, '').trim();
       title.textContent = t || 'Brightspace';
       if (t) setTitle(t);
+      // Quiz links inside the framed page open in a new tab too.
+      if (!doc.bsxQuizLinks) {
+        doc.bsxQuizLinks = true;
+        doc.addEventListener('click', (ev) => quizInNewTab(ev, doc.baseURI), true);
+      }
       // Hide Brightspace's own header and navigation bar inside the frame.
       for (const el of doc.querySelectorAll('d2l-navigation, header > nav, .d2l-navigation-s, .d2l-navigation-s-header')) el.style.setProperty('display', 'none', 'important');
     });
@@ -905,6 +946,9 @@ BSX.ui = (() => {
       h('div', { class: 'traylabel' }, 'Undated readings in To Do'),
       h('div', { class: 'seg' }, [true, false].map((on) => h('button', { type: 'button', class: (settings.undated !== false) === on ? 'on' : null, onclick: () => { settings.undated = on; saveSettings(); render(); openTray('account'); } }, on ? 'Show' : 'Off'))),
       h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'Readings and pages with no due date that you have not opened yet, in a \u201cNo due date\u201d group under To Do, for this term\u2019s courses.'),
+      h('div', { class: 'traylabel' }, 'Preload courses'),
+      h('div', { class: 'seg' }, [true, false].map((on) => h('button', { type: 'button', class: (settings.preload !== false) === on ? 'on' : null, onclick: () => { settings.preload = on; saveSettings(); if (BSX.warmup) (on ? BSX.warmup.start({ force: true }) : BSX.warmup.stop()); openTray('account'); } }, on ? 'On' : 'Off'))),
+      h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'Reads your current courses\u2019 pages in the background once a page has loaded, so they open at once, even the first time. Uses more requests to Brightspace.'),
       h('div', { class: 'traylabel' }, 'Search inside files'),
       h('div', { class: 'seg' }, [false, true].map((on) => h('button', { type: 'button', class: Boolean(settings.fileText) === on ? 'on' : null, onclick: () => { settings.fileText = on; saveSettings(); if (!on && BSX.filetext) BSX.filetext.forget(); openTray('account'); } }, on ? 'Read them' : 'Off'))),
       h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'When on, search (s) also finds words inside your courses\u2019 PDFs and images. They are read on this computer, scans with OCR, starting the next time you search; nothing is sent anywhere. Off deletes the text it kept.'),
@@ -1098,6 +1142,7 @@ BSX.ui = (() => {
       try {
         sessionStorage.setItem(LAST, location.pathname + location.search + location.hash);
       } catch {}
+      if (BSX.warmup) BSX.warmup.start(); // once per page load, after the first page is drawn (warmup.js)
     } catch (e) {
       if (id === renderId && frame) frame.main.replaceChildren(errorBox(e));
     }

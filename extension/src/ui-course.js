@@ -811,6 +811,7 @@
         msg.className = 'msg ok';
         msg.textContent = s.submitted ? `Submitted ${chosen.map((f) => f.name).join(', ')}.` : 'Sent. Brightspace has not listed it yet; check again in a moment.';
         ui.flash(s.submitted ? `Submission successful: ${a.name}` : `Sent ${a.name}. Brightspace has not listed it yet.`, 'ok');
+        if (s.submitted && ui.confetti) ui.confetti(ui.colorOf ? [ui.colorOf(course.id)] : undefined); // in the course's colour
         setTimeout(() => { if (box.isConnected) onDone(); }, 600);
       } catch (e) {
         go.disabled = false;

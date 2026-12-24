@@ -1,6 +1,8 @@
 // Development server: runs the extension's content scripts against a made-up Brightspace,
 // so the interface can be opened in any browser without signing in.
-//   node tools/dev-server.js [port]      then open http://localhost:8765/d2l/home
+//   node tools/dev-server.js [port] [apiMs] [pageMs]   then open http://localhost:8765/d2l/home
+// apiMs, pageMs (optional): a delay for each API answer and each Brightspace page the wrapper
+// fetches, to see it as on a real network (Brightspace answers in roughly 60-200 ms).
 // Any /d2l/... page address works (course homes, grades, and so on). Add ?bsxtheme=dark
 // to preset the theme, or ?bsxdash=list|activity to preset the dashboard view.
 const http = require('http');
@@ -11,6 +13,8 @@ const statuses = []; // what pages reported back about themselves (see the page 
 
 const ext = path.join(__dirname, '..', 'extension');
 const port = Number(process.argv[2]) || 8765;
+const API_MS = Number(process.argv[3]) || 0;
+const PAGE_MS = Number(process.argv[4]) || API_MS;
 const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.gz': 'application/gzip' };
 
 // `real` is for a browser that has the extension itself loaded (tools/dev-extension.js):
@@ -99,9 +103,18 @@ ${scripts}
 http
   .createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${port}`);
+    // The network delay (see apiMs, pageMs): API answers, and pages fetched by script (not the
+    // page the browser opens, nor the extension's own files).
+    const fetched = req.headers['sec-fetch-dest'] === 'empty' && url.pathname.startsWith('/d2l/');
+    const lag = !fetched ? 0 : url.pathname.startsWith('/d2l/api/') ? API_MS : PAGE_MS;
+    if (process.env.BSX_LOG && fetched) console.log(`${Date.now()} ${url.pathname}${url.search}`); // request timeline
     const send = (status, type, body) => {
-      res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
-      res.end(body);
+      const out = () => {
+        res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+        res.end(body);
+      };
+      if (lag) setTimeout(out, lag);
+      else out();
     };
     if (url.pathname === '/__status') {
       if (req.method === 'POST') {

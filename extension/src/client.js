@@ -4,7 +4,13 @@ globalThis.BSX = globalThis.BSX || {};
 
 BSX.client = (() => {
   const TTL = 2 * 60 * 1000;
-  const MAX_CONCURRENT = 4;
+  // Requests at once: starts at START_LIMIT and grows with good answers (see answered), up to the most the connection allows (HTTP/2 and later multiplex many
+  // requests on one connection; HTTP/1.1 browsers open 6 per site, and extra requests would
+  // queue in the browser, out of reach of the priorities below). A 429 halves it.
+  const START_LIMIT = 6;
+  const MIN_LIMIT = 2;
+  const H1_LIMIT = 6;
+  const H2_LIMIT = 16;
   const MAX_PAGES = 20;
   const RETRY_DELAYS = [500, 1500];
   const MAX_RETRY_MS = 4000;
@@ -18,6 +24,40 @@ BSX.client = (() => {
   const later = [];
   let active = 0;
   let versions = null;
+  let limit = START_LIMIT;
+  let okRun = 0;
+  let maxLimit = null; // known once an answer shows which protocol the site uses
+
+  function connectionLimit() {
+    if (maxLimit != null) return maxLimit;
+    try {
+      const seen = globalThis.performance?.getEntriesByType?.('resource') || [];
+      const mine = seen.filter((e) => e.name && e.name.startsWith(`${globalThis.location?.origin}/d2l/`) && e.nextHopProtocol);
+      const proto = mine.length ? mine[mine.length - 1].nextHopProtocol : '';
+      if (proto) maxLimit = /^(h2|h3)/i.test(proto) ? H2_LIMIT : H1_LIMIT;
+    } catch {}
+    return maxLimit ?? (globalThis.performance?.getEntriesByType ? H1_LIMIT : H2_LIMIT);
+  }
+  // Every answer adjusts the limit, as TCP does: until the first 429 each good answer adds
+  // one (the limit doubles about once per round trip); after a 429 halves it, it grows by one
+  // per `limit` good answers in a row.
+  let throttled = false;
+  function answered(status) {
+    if (status === 429) {
+      limit = Math.max(MIN_LIMIT, Math.floor(limit / 2));
+      throttled = true;
+      okRun = 0;
+      return;
+    }
+    if (!throttled || ++okRun >= limit) {
+      okRun = 0;
+      const next = Math.min(connectionLimit(), limit + 1);
+      if (next > limit) {
+        limit = next;
+        pump();
+      }
+    }
+  }
 
   class ApiError extends Error {
     constructor(status, path) {
@@ -28,24 +68,47 @@ BSX.client = (() => {
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  function slot(low = false) {
+  // Low requests (checks of saved answers, background preloading) never take the last slot,
+  // so a page being opened always has one free. A background request is given a `ticket`;
+  // when the page then asks for the same address, promote(ticket) moves it to the front.
+  function slot(low = false, ticket = null) {
+    if (ticket && ticket.urgent) low = false;
     return new Promise((resolve) => {
       const go = () => {
         active++;
         resolve();
       };
-      if (active < MAX_CONCURRENT) go();
-      else (low ? later : urgent).push(go);
+      if (active < (low ? limit - 1 : limit)) go();
+      else if (low) {
+        later.push(go);
+        if (ticket) ticket.queued = go;
+      } else urgent.push(go);
     });
+  }
+  function pump() {
+    while (active < limit && urgent.length) urgent.shift()();
+    while (active < limit - 1 && later.length) later.shift()();
   }
   function release() {
     active--;
-    const next = urgent.shift() || later.shift();
-    if (next) next();
+    pump();
   }
+  function promote(ticket) {
+    if (!ticket || ticket.urgent) return;
+    ticket.urgent = true;
+    const go = ticket.queued;
+    ticket.queued = null;
+    const i = go ? later.indexOf(go) : -1;
+    if (i < 0) return;
+    later.splice(i, 1);
+    if (active < limit) go();
+    else urgent.push(go);
+  }
+  // True while a request for the page being shown waits for a slot (preloading then pauses).
+  const busy = () => urgent.length > 0;
 
-  async function withSlot(fn, low = false) {
-    await slot(low);
+  async function withSlot(fn, low = false, ticket = null) {
+    await slot(low, ticket);
     try {
       return await fn();
     } finally {
@@ -67,11 +130,12 @@ BSX.client = (() => {
     return Number.isNaN(at) ? fallback : Math.min(Math.max(0, at - Date.now()), MAX_RETRY_MS);
   }
 
-  async function raw(path, { low = false } = {}) {
+  async function raw(path, { low = false, ticket = null } = {}) {
     for (let attempt = 0; ; attempt++) {
       let delay = null;
       const out = await withSlot(async () => {
         const res = await fetch(path, { credentials: 'same-origin' });
+        answered(res.status);
         if (res.status === 429 && attempt < RETRY_DELAYS.length) {
           delay = retryDelay(res, attempt);
           return null;
@@ -82,7 +146,7 @@ BSX.client = (() => {
         const type = res.headers ? (res.headers.get('content-type') ?? res.headers.get('Content-Type')) : null;
         if (type != null && !/json/i.test(type)) throw new ApiError(401, path);
         return await res.json();
-      }, low);
+      }, low, ticket);
       if (delay == null) return out;
       await sleep(delay);
     }
@@ -96,12 +160,14 @@ BSX.client = (() => {
   const KEY = `bsxCache:${globalThis.location?.host || ''}`;
   const KEEP = 7 * 864e5;
   const MAX_ENTRY = 400e3; // characters; very long answers (big classlists) are not kept
-  const MAX_TOTAL = 4e6;
+  const MAX_TOTAL = 10e6; // room for every current course once preloaded (unlimitedStorage)
   const RESAVE = 60 * 60 * 1000; // an unchanged answer's date is written again at most this often
   const listeners = new Set();
   let saved = new Map(); // path -> { at, json }
   let savedUserId = null;
-  let bypass = false; // after Refresh, this page always waits for Brightspace
+  // After Refresh (or a write), saved answers older than that moment are not shown: the page
+  // waits for Brightspace. Answers saved since (by preloading, say) are shown at once again.
+  let bypassBefore = 0;
   let saveTimer = null;
   let changeTimer = null;
   let generation = 0;
@@ -186,8 +252,8 @@ BSX.client = (() => {
     try {
       // What's New snapshots (whatsnew.js), the due dates handed to reminders (reminders.js) and
       // the reminders already shown, what the Edfinity reader kept (edfinity.js) and the Alerts
-      // read marks (notices.js)
-      Promise.resolve(store.remove([`bsxSeen:${globalThis.location?.host || ''}`, 'bsxDeadlines', 'bsxNotified', 'bsxNotifyUrls', 'bsxEdfinity', `bsxRead:${globalThis.location?.host || ''}`])).catch(() => {});
+      // read marks (notices.js), and when courses were last preloaded (warmup.js)
+      Promise.resolve(store.remove([`bsxSeen:${globalThis.location?.host || ''}`, 'bsxDeadlines', 'bsxNotified', 'bsxNotifyUrls', 'bsxEdfinity', `bsxRead:${globalThis.location?.host || ''}`, `bsxWarm:${globalThis.location?.host || ''}`])).catch(() => {});
     } catch {}
   }
 
@@ -202,16 +268,23 @@ BSX.client = (() => {
   const lasting = (e) => e instanceof ApiError && (e.status === 403 || e.status === 404);
 
   // `path` is an API address; `fetcher` (optional) produces the answer some other way, for
-  // facts worked out from a page (see keep).
-  function get(path, fetcher = raw) {
+  // facts worked out from a page (see keep). `bg`: a background (preloading) request, which
+  // waits behind everything else until the page itself asks for the same address.
+  function get(path, fetcher = raw, bg = false) {
     const hit = cache.get(path);
-    if (hit && Date.now() - hit.at < TTL) return hit.promise;
+    if (hit && Date.now() - hit.at < TTL) {
+      if (!bg) promote(hit.ticket);
+      return hit.promise;
+    }
     const gen = generation;
-    const entry = { at: Date.now(), promise: null };
+    const entry = { at: Date.now(), promise: null, ticket: bg ? { urgent: false, queued: null } : null };
     let forgotSelf = false;
     entry.promise = (async () => {
       await ready;
-      const old = hit || bypass ? null : saved.get(path);
+      // A saved answer is shown at once, also when this page's own copy has expired (it is no
+      // older than the saved one), unless Refresh came after it was saved.
+      let old = saved.get(path) || null;
+      if (old && old.at < bypassBefore) old = null;
       let data = null;
       if (old) {
         try {
@@ -221,7 +294,7 @@ BSX.client = (() => {
         }
       }
       // With a saved answer to show, the check with Brightspace waits behind requests that have none.
-      const fresh = fetcher(path, { low: data != null });
+      const fresh = fetcher(path, { low: bg || data != null, ticket: entry.ticket });
       let json = null;
       const savedFresh = fresh.then(
         async (d) => {
@@ -307,7 +380,8 @@ BSX.client = (() => {
   const le = async (tail) => get(await lePath(tail));
 
   // { PagingInfo: { Bookmark, HasMoreItems }, Items: [] }
-  async function lpBookmarked(tail) {
+  const lpBookmarked = (tail) => pagedLp(tail, lp);
+  async function pagedLp(tail, lp) {
     const items = [];
     const seen = new Set();
     let bookmark = '';
@@ -325,7 +399,8 @@ BSX.client = (() => {
   }
 
   // { Objects: [], Next: url | null }
-  async function leObjects(tail) {
+  const leObjects = (tail) => pagedLe(tail, le, get);
+  async function pagedLe(tail, le, get) {
     let page = await le(tail);
     const items = [...(page.Objects || [])];
     for (let i = 1; i < MAX_PAGES && page.Next; i++) {
@@ -338,15 +413,19 @@ BSX.client = (() => {
   }
 
   // A Brightspace page's HTML (same origin, GET), for facts the API refuses students.
-  function page(path) {
+  function page(path, bg = false) {
     const hit = pages.get(path);
-    if (hit && Date.now() - hit.at < TTL) return hit.promise;
-    const entry = { at: Date.now(), promise: null };
+    if (hit && Date.now() - hit.at < TTL) {
+      if (!bg) promote(hit.ticket);
+      return hit.promise;
+    }
+    const entry = { at: Date.now(), promise: null, ticket: bg ? { urgent: false, queued: null } : null };
     entry.promise = (async () => {
       for (let attempt = 0; ; attempt++) {
         let delay = null;
         const out = await withSlot(async () => {
           const res = await fetch(path, { credentials: 'same-origin' });
+          answered(res.status);
           if (res.status === 429 && attempt < RETRY_DELAYS.length) {
             delay = retryDelay(res, attempt);
             return null;
@@ -357,7 +436,7 @@ BSX.client = (() => {
           }
           if (!res.ok) throw new ApiError(res.status, path);
           return await res.text();
-        });
+        }, bg, entry.ticket);
         if (delay == null) return out;
         await sleep(delay);
       }
@@ -429,7 +508,7 @@ BSX.client = (() => {
     generation++;
     pages.clear();
     cache.clear();
-    bypass = true;
+    bypassBefore = Date.now() + 1; // also answers saved in this very millisecond
   };
   const onChange = (fn) => listeners.add(fn);
 
@@ -437,5 +516,24 @@ BSX.client = (() => {
   // page), kept like an API answer: shown at once from the last visit, then refreshed.
   const keep = (key, fetcher) => get(`keep:${key}`, () => fetcher());
 
-  return { ApiError, lp, le, lpPath, lePath, lpBookmarked, leObjects, page, send, keep, clear, forget, onChange };
+  // The same reading calls, as background requests: for data.js built on top of it
+  // (BSX.makeData(client.background)), so preloading shares the cache and saved answers but
+  // never delays the page being opened.
+  const background = (() => {
+    const bgGet = (path) => get(path, raw, true);
+    const lp = async (tail) => bgGet(await lpPath(tail));
+    const le = async (tail) => bgGet(await lePath(tail));
+    return {
+      ApiError, lpPath, lePath, onChange, background: null,
+      lp, le,
+      lpBookmarked: (tail) => pagedLp(tail, lp),
+      leObjects: (tail) => pagedLe(tail, le, bgGet),
+      page: (path) => page(path, true),
+      keep: (key, fetcher) => get(`keep:${key}`, () => fetcher(), true),
+      send: () => Promise.reject(new Error('Background requests do not write')),
+      clear: () => {},
+    };
+  })();
+
+  return { ApiError, lp, le, lpPath, lePath, lpBookmarked, leObjects, page, send, keep, clear, forget, onChange, busy, background };
 })();

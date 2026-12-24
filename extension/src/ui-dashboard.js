@@ -728,7 +728,8 @@
     if (!safe) return '#/';
     try {
       const u = new URL(safe);
-      if (u.pathname.startsWith('/d2l/') && !/^\/d2l\/(login|logout|lp\/auth\/|api\/|lms\/quizzing\/user\/attempt\/)/i.test(u.pathname)) return `#/open?u=${encodeURIComponent(u.pathname + u.search)}`;
+      // Quiz pages keep their own address, so the click opens them in a new tab (ui-core.js).
+      if (u.pathname.startsWith('/d2l/') && !/^\/d2l\/(login|logout|lp\/auth\/|api\/|lms\/quizzing\/user\/(attempt\/|quiz_summary\.d2l))/i.test(u.pathname)) return `#/open?u=${encodeURIComponent(u.pathname + u.search)}`;
     } catch {}
     return safe;
   }

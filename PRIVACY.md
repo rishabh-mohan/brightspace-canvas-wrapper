@@ -22,7 +22,7 @@ Everything is stored in your own browser, using the browser's extension storage:
 - your settings, pins, nicknames and course colours, including the credit hours and earlier GPA you enter in the GPA calculator;
 - your own To Do items and ticked-off tasks;
 - your Ed API token, if you add one;
-- recent Brightspace pages and answers, kept so pages load faster. Signing out of Brightspace clears these;
+- recent Brightspace pages and answers, kept so pages load faster. With Preload courses on (Account; on by default), your current courses' pages are read from Brightspace in the background so they are ready before you open them. The time of the last preload is kept, so it is not repeated more than every 30 minutes. Signing out of Brightspace clears these;
 - a snapshot of each course from your last visit (item ids, dates and scores; feedback comments only as a short hash, never titles or text), so What's New can show what changed. Signing out of Brightspace clears it;
 - if you turn on Reminders: your reminder settings, the upcoming deadlines they use (title, course, due date and link), a list of reminders already shown so none is shown twice, and the link each notification opens. Turning Reminders off, or signing out of Brightspace, clears all but the settings;
 - the text read from your course files, if you turn on Search inside files. Turning it off, or signing out of Brightspace, clears it;

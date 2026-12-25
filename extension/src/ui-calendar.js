@@ -11,14 +11,14 @@
     const year = r.year ?? today.getFullYear();
     const month = r.month ?? today.getMonth();
     const first = new Date(year, month, 1);
-    const gridStart = new Date(year, month, 1 - first.getDay());
-    const gridEnd = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + 42);
+    const [gridStart, gridEnd] = ui.monthGrid(year, month);
 
     const courses = await data.courses();
     const listed = ui.shownCourses(courses); // without courses hidden from the Dashboard
     const hidden = new Set(settings.calHidden);
     const shown = listed.filter((c) => !hidden.has(c.id));
     const fetched = await data.calendar(shown.map((c) => c.id), gridStart.getTime(), gridEnd.getTime());
+    if (BSX.warmup) BSX.warmup.months(year, month); // the months either side, for the arrows
     const names = new Map(courses.map((c) => [c.id, nameOf(c)]));
     // The student's own To Do items sit on the calendar too.
     const personalCourses = new Set(shown.map((c) => c.id));

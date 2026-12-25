@@ -20,6 +20,7 @@ assert.strictEqual(N.typeOfWork({ kind: 'external' }), 'other');
 assert.strictEqual(N.typeOfWork({ kind: 'todo', personal: true }), 'other');
 assert.strictEqual(N.typeOfNew({ type: 'news' }), 'news');
 assert.strictEqual(N.typeOfNew({ type: 'grade', kind: undefined }), 'grade');
+assert.strictEqual(N.typeOfNew({ type: 'final' }), 'grade', 'muted with grades');
 assert.strictEqual(N.typeOfNew({ type: 'content' }), 'content');
 assert.strictEqual(N.typeOfNew({ type: 'work', kind: 'quiz' }), 'quiz');
 assert.strictEqual(N.typeOfNew({ type: 'due', kind: 'discussion' }), 'discussion');

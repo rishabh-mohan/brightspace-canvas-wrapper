@@ -107,7 +107,7 @@
     // sheet): the header is bold, and the button should not make it taller.
     return h('span', { class: 'gmenu', style: 'font-weight:400;margin:-8px -6px -8px 0;display:inline-flex', onclick: stop, onkeydown: (ev) => (ev.key === ' ' || ev.key === 'Enter') && ev.stopPropagation() }, menu);
   }
-  const whatIf = { on: false, courseId: null, overrides: new Map(), allItems: undefined, solver: undefined, addedGroups: [], addedItems: [], nextId: 1 };
+  const whatIf = { on: false, courseId: null, overrides: new Map(), allItems: undefined, solver: undefined, addedGroups: [], addedItems: [], counted: {}, weights: {}, weigh: false, saved: null, nextId: 1 };
   let wiFocus = null;
   const hasEdToken = () => Boolean(settings.ed?.hasToken || settings.ed?.token);
 
@@ -811,6 +811,7 @@
         msg.className = 'msg ok';
         msg.textContent = s.submitted ? `Submitted ${chosen.map((f) => f.name).join(', ')}.` : 'Sent. Brightspace has not listed it yet; check again in a moment.';
         ui.flash(s.submitted ? `Submission successful: ${a.name}` : `Sent ${a.name}. Brightspace has not listed it yet.`, 'ok');
+        if (s.submitted && ui.confetti) ui.confetti(ui.colorOf ? [ui.colorOf(course.id)] : undefined); // in the course's colour
         setTimeout(() => { if (box.isConnected) onDone(); }, 600);
       } catch (e) {
         go.disabled = false;
@@ -982,7 +983,7 @@
   async function grades(course) {
     const id = course.id;
     if (whatIf.courseId !== id) {
-      Object.assign(whatIf, { on: false, courseId: id, overrides: new Map(), allItems: undefined, solver: undefined, addedGroups: [], addedItems: [], nextId: 1 });
+      Object.assign(whatIf, { on: false, courseId: id, overrides: new Map(), allItems: undefined, solver: undefined, addedGroups: [], addedItems: [], counted: {}, weights: {}, weigh: false, saved: settings.gradePlans?.[id] || null, nextId: 1 });
       wiFocus = null;
     }
     // Outside sites are asked at once, alongside the gradebook (requests are shared, not repeated).
@@ -1014,9 +1015,34 @@
       }
     }
     const base = new Map([...outside].map(([k, o]) => [k, o.score]));
-    const points = g.system === 'Points';
-    const weighted = g.system === 'Weighted';
-    const canEstimate = points || weighted;
+    const canEstimate = g.system === 'Points' || g.system === 'Weighted';
+    // The student's changes from an earlier visit (settings.gradePlans). A score typed for work
+    // that has been graded, or graded differently, since then no longer stands.
+    const realScore = (i) => (i.value && i.value.score != null ? i.value.score : outside.has(i.id) ? +outside.get(i.id).score.toFixed(2) : null);
+    if (whatIf.saved) {
+      const p = whatIf.saved;
+      const scores = new Map();
+      for (const i of g.groups.flatMap((x) => x.items)) {
+        const o = p.overrides[i.id];
+        if (o && (o.was ?? null) === realScore(i)) scores.set(i.id, o.s);
+      }
+      const used = [...p.groups, ...p.items].map((x) => Number(String(x.id).split('-').pop())).filter(Number.isFinite);
+      Object.assign(whatIf, { saved: null, overrides: scores, addedGroups: p.groups.map((x) => ({ ...x })), addedItems: p.items.map((x) => ({ ...x })), counted: { ...p.counted }, weights: { ...p.weights }, weigh: p.weigh, nextId: Math.max(0, ...used) + 1 });
+    }
+    // Keep them: called after every change, writes only when something differs.
+    const keepPlan = () => {
+      const scoreOf = new Map(g.groups.flatMap((x) => x.items).map((i) => [i.id, realScore(i)]));
+      const plan = BSX.gradetools.cleanPlan({ overrides: Object.fromEntries([...whatIf.overrides].map(([k, s]) => [k, { s, was: scoreOf.get(k) ?? null }])), counted: whatIf.counted, weights: whatIf.weights, weigh: whatIf.weigh, groups: whatIf.addedGroups, items: whatIf.addedItems });
+      if (JSON.stringify(plan) === JSON.stringify(settings.gradePlans?.[id] || null)) return;
+      settings.gradePlans = { ...(settings.gradePlans || {}) };
+      if (plan) settings.gradePlans[id] = plan;
+      else delete settings.gradePlans[id];
+      ui.saveSettings();
+    };
+    // A points gradebook tried with weights (a syllabus that gives percentages) acts as a weighted one.
+    const weighing = g.system === 'Points' && whatIf.on && whatIf.weigh;
+    const weighted = g.system === 'Weighted' || weighing;
+    const points = g.system === 'Points' && !weighing;
     // Items Brightspace marks "not counted" join the totals when the student says so.
     const anyExcluded = g.groups.some((x) => x.items.some((i) => i.excluded));
     g.count_excluded = Boolean(settings.countExcluded);
@@ -1026,6 +1052,9 @@
         ? data.withWhatIf(g, {
             groups: whatIf.addedGroups.map((cg) => ({ ...cg, name: (cg.name || '').trim() || 'New category' })),
             items: whatIf.addedItems,
+            counted: whatIf.counted,
+            weights: whatIf.weights,
+            weigh: whatIf.weigh,
           })
         : g;
       next.count_excluded = g.count_excluded;
@@ -1041,7 +1070,7 @@
       }
       return m;
     };
-    const hasWhatIfChanges = () => whatIf.on && (whatIf.overrides.size > 0 || whatIf.addedGroups.length > 0 || whatIf.addedItems.length > 0);
+    const hasWhatIfChanges = () => whatIf.on && (whatIf.weigh || Object.keys(whatIf.counted).length > 0 || Object.keys(whatIf.weights).length > 0 || whatIf.overrides.size > 0 || whatIf.addedGroups.length > 0 || whatIf.addedItems.length > 0);
     // In a course that counts an empty grade as 0, the total does too, unless the student
     // ticks "based only on graded assignments".
     // What-If works as in Canvas: a blank grade stays out of the total until a score is typed
@@ -1062,11 +1091,15 @@
         weightsHost.replaceChildren();
         return;
       }
+      const sum = named.reduce((s, x) => s + (x.weight || 0), 0);
+      const off = whatIf.on && Math.abs(sum - 100) > 0.05;
       weightsHost.replaceChildren(
-        ui.sideSection('Assignments are weighted by group',
+        ui.sideSection('Assignments are weighted by group', [
           h('table', { class: 'grid tight' },
             h('thead', null, h('tr', null, h('th', null, 'Group'), h('th', { class: 'num' }, 'Weight'))),
-            h('tbody', null, named.map((x) => h('tr', null, h('td', null, x.name, x.custom ? ui.tag('What-If') : null), h('td', { class: 'num' }, x.weight != null ? `${num(x.weight)}%` : ''))))))
+            h('tbody', null, named.map((x) => h('tr', null, h('td', null, x.name, x.custom ? ui.tag('What-If') : null), h('td', { class: 'num' }, x.weight != null ? `${num(x.weight)}%` : ''))),
+              whatIf.on ? h('tr', null, h('td', { class: 't dark' }, 'Total'), h('td', { class: 'num t dark' }, `${num(sum)}%`)) : null)),
+          off ? h('p', { class: 'muted small' }, 'These don’t add up to 100%, so each counts in proportion.') : null])
       );
     }
     function refreshViewG() {
@@ -1074,7 +1107,14 @@
       drawTotal();
       drawWeights();
     }
+    const resetBtn = h('button', { type: 'button', class: 'btn wi-addbtn', title: 'Remove every What-If score, category, weight and count or ignore choice in this course', onclick: () => {
+      Object.assign(whatIf, { overrides: new Map(), addedGroups: [], addedItems: [], counted: {}, weights: {}, weigh: false });
+      keepPlan();
+      ui.render();
+    } }, 'Clear my changes');
     function drawTotal() {
+      if (whatIf.on) keepPlan();
+      resetBtn.hidden = !hasWhatIfChanges();
       // One tally gives the total, the drops and the groups on each What-If keystroke.
       const res = data.results(curG, inputs(), { allItems });
       const hyp = hasWhatIfChanges() || allItems ? res.estimate : null;
@@ -1104,8 +1144,9 @@
     // Worked out again on every What-If change, since a new score can change what is dropped.
     const rowById = new Map(); // item id -> { tr, tag: its .droptag }
     function markDropped({ dropped, marked }) {
-      for (const [itemId, { tr, tag }] of rowById) {
+      for (const [itemId, { tr, tag, count, auto }] of rowById) {
         const on = dropped.has(itemId);
+        if (count) count.checked = auto && !on;
         tr.classList.toggle('dropped', on);
         if (tag) {
           tag.hidden = !on;
@@ -1176,6 +1217,43 @@
       ui.render();
     };
 
+    // A weight the student can change: `key` as in whatIf.weights, `now` what is used, `real` the
+    // course's own (typing that again, or nothing, takes the change back).
+    const weightInput = (key, now, real, name) => {
+      const input = h('input', { class: 'wi wi-wt', type: 'number', min: '0', max: '100', step: 'any', value: now != null ? String(now) : '', placeholder: real != null ? String(real) : '0', title: real != null ? `This course’s own weight: ${num(real)}%` : 'Weight', 'aria-label': `Weight percent for ${name}` });
+      const mark = () => input.classList.toggle('changed', whatIf.weights[key] != null);
+      input.addEventListener('input', () => {
+        const n = input.value === '' ? null : Number(input.value);
+        if (n != null && !(Number.isFinite(n) && n >= 0)) return;
+        if (n == null || n === real) delete whatIf.weights[key];
+        else whatIf.weights[key] = n;
+        mark();
+        refreshViewG();
+      });
+      mark();
+      return h('label', { class: 'wi-meta wi-desktop' }, 'Weight', input, '%');
+    };
+    const shares = weighing ? data.pointShares(g) : {};
+    const realWeight = new Map(g.groups.map((x) => [x.id, weighing ? shares[String(x.id)] : x.weight]));
+    // The box that counts a grade or leaves it out. It shows what happens now (dropped and "not
+    // counted" grades are unticked); a tick that only says the same is not kept as a choice.
+    const countBox = (i) => {
+      if (!whatIf.on || !canEstimate || data.whyNot(curG, { ...i, ignored: false, excluded: false })) return null;
+      const input = h('input', { type: 'checkbox', class: 'wi-count', 'data-wi-focus': `count-${i.id}`, title: 'Count this grade in the total', 'aria-label': `Count ${i.name} in the total` });
+      input.addEventListener('change', () => {
+        const want = input.checked;
+        delete whatIf.counted[i.id];
+        const plain = buildViewG();
+        const own = plain.groups.flatMap((x) => x.items).find((x) => x.id === i.id);
+        const auto = Boolean(own) && (!own.excluded || plain.count_excluded) && !data.dropped(plain, inputs(), { allItems }).has(i.id);
+        if (auto !== want) whatIf.counted[i.id] = want;
+        keepPlan();
+        wiFocus = `count-${i.id}`;
+        ui.render();
+      });
+      return input;
+    };
+
     const sortMode = settings.gradeSort || 'group';
     const rows = [];
     const flat = [];
@@ -1194,6 +1272,7 @@
             cg.name = nameIn.value;
             const live = curG.groups.find((x) => x.id === cg.id);
             if (live) live.name = cg.name.trim() || 'New category';
+            keepPlan();
             drawWeights();
           });
           nameIn.addEventListener('blur', () => {
@@ -1240,6 +1319,7 @@
             onclick: () => {
               whatIf.addedGroups = whatIf.addedGroups.filter((x) => x.id !== group.id);
               whatIf.addedItems = whatIf.addedItems.filter((x) => x.groupId !== group.id);
+              keepPlan();
               ui.render();
             },
           }, ic('close', 14));
@@ -1249,7 +1329,7 @@
         } else {
           const ruleSpan = rule ? h('span', { class: 'muted small wi-rule' }, ` · ${rule}`) : null;
           const headCell = whatIf.on && canEstimate
-            ? h('div', { class: 'wi-ghead' }, h('span', null, group.name, ruleSpan), h('button', { type: 'button', class: 'btn wi-addbtn wi-desktop', onclick: () => addItemTo(group.id) }, '+ Add item'))
+            ? h('div', { class: 'wi-ghead' }, h('span', null, group.name, ruleSpan), weighted ? weightInput(String(group.id), group.weight, realWeight.get(group.id) ?? null, group.name) : null, h('button', { type: 'button', class: 'btn wi-addbtn wi-desktop', onclick: () => addItemTo(group.id) }, '+ Add item'))
             : [group.name, ruleSpan];
           rows.push(h('tr', { class: 'grouprow' }, h('td', { colspan: '2' }, headCell), ...cells));
         }
@@ -1266,7 +1346,7 @@
           };
           const pctCell = h('td', { class: 'num' }, fmtCustomPct());
           const nameIn = h('input', { class: 'wi-name', type: 'text', value: it ? it.name : i.name, 'data-wi-focus': i.id, 'aria-label': 'What-If item name', placeholder: 'Item name' });
-          nameIn.addEventListener('input', () => { if (it) it.name = nameIn.value; });
+          nameIn.addEventListener('input', () => { if (it) { it.name = nameIn.value; keepPlan(); } });
           const bonusIn = h('input', { type: 'checkbox', checked: Boolean(it?.bonus) });
           bonusIn.addEventListener('change', () => {
             if (!it) return;
@@ -1316,6 +1396,7 @@
             'aria-label': `Remove ${it?.name || i.name}`,
             onclick: () => {
               whatIf.addedItems = whatIf.addedItems.filter((x) => x.id !== i.id);
+              keepPlan();
               ui.render();
             },
           }, ic('close', 14));
@@ -1387,15 +1468,18 @@
           scoreCell = h('td', { class: 'num' }, h('span', { title: ungraded ? (g.null_is_zero ? 'Not graded yet; this course counts it as 0' : 'Not graded yet') : v.displayed || null }, scoreText(v, i)));
         }
         const dropTag = h('span', { class: 'droptag', hidden: true, title: 'Left out by this group’s drop rule' }, ui.tag('dropped'));
-        const tr = h('tr', null,
-          h('td', null, a ? h('a', { class: 't', href: itemHref(id, a) }, i.name) : h('span', { class: 't dark' }, i.name), i.bonus ? ui.tag('bonus') : null, i.excluded ? ui.tag('not counted') : null, a ? stateTag(id, a) : null, outside.has(i.id) ? h('span', { title: `Brightspace has not posted this score yet; this one is from ${outside.get(i.id).source}` }, ui.tag(`from ${outside.get(i.id).source}`)) : null, dropTag, v && v.comment ? h('div', { class: 'note' }, v.comment) : null),
+        const count = countBox(i);
+        const own = whatIf.on && g.system === 'Weighted' && !group.name && !i.custom && !data.whyNot(curG, { ...i, ignored: false, excluded: false, weight: 1 })
+          ? weightInput(`item:${i.id}`, i.weight, g.groups.flatMap((x) => x.items).find((x) => x.id === i.id)?.weight ?? null, i.name) : null;
+        const tr = h('tr', i.ignored ? { class: 'wi-ignored' } : null,
+          h('td', null, count, a ? h('a', { class: 't', href: itemHref(id, a) }, i.name) : h('span', { class: 't dark' }, i.name), i.bonus ? ui.tag('bonus') : null, i.ignored ? ui.tag('ignored') : i.excluded ? ui.tag('not counted') : null, i.forced ? ui.tag('counted by you') : null, own, a ? stateTag(id, a) : null, outside.has(i.id) ? h('span', { title: `Brightspace has not posted this score yet; this one is from ${outside.get(i.id).source}` }, ui.tag(`from ${outside.get(i.id).source}`)) : null, dropTag, v && v.comment ? h('div', { class: 'note' }, v.comment) : null),
           h('td', { class: 'muted small nowrap' }, a && a.due_at ? when(a.due_at) : ''),
           scoreCell,
           h('td', { class: 'num' }, num(possible)),
           pctCell);
         flat.push({ i, a, el: tr, due: a && a.due_at ? Date.parse(a.due_at) : Infinity });
         rows.push(tr);
-        rowById.set(i.id, { tr, tag: dropTag });
+        rowById.set(i.id, { tr, tag: dropTag, count, auto: !i.ignored && (!i.excluded || g.count_excluded) });
       }
     }
     drawTotal();
@@ -1430,7 +1514,7 @@
     // same engine and inputs as the total (outside scores, What-If scores, graded-only), so it
     // always matches the What-If total. The course's grade scheme is asked for only here.
     const GT = BSX.gradetools;
-    const pool = canEstimate ? GT.solverTargets(g, { estimable: data.estimable, filled: base }) : null;
+    const pool = canEstimate ? GT.solverTargets({ ...curG, groups: curG.groups.map((x) => ({ ...x, items: x.items.filter((i) => !i.custom) })) }, { estimable: data.estimable, filled: base }) : null;
     const solver = pool && pool.choices.length
       ? ui.lazy(data.gradeScheme(id, g.scheme_id).catch(() => null), (scheme) => {
         const scale = GT.gradeScale(scheme);
@@ -1492,10 +1576,17 @@
         totalTop,
         whatIf.on && canEstimate
           ? h('div', { class: 'banner' },
-              h('div', null, weighted ? 'What-If scores: type a score to see the effect, including for work that is not graded yet. Blank grades stay out of the total until you type one. On desktop, add custom items or categories too.' : 'What-If scores: type a score to see the effect, including for work that is not graded yet. Blank grades stay out of the total until you type one. On desktop, add custom items or categories too.'),
-              h('div', { class: 'wi-bar wi-desktop' },
-                h('button', { type: 'button', class: 'btn wi-addbtn', onclick: addCategory }, '+ Add category'),
-                h('button', { type: 'button', class: 'btn wi-addbtn', onclick: () => addItemTo(0) }, '+ Add item')))
+              h('div', null, 'What-If: type a score to see its effect, and untick a grade to leave it out (or tick a dropped one to count it). On desktop you can also add categories and grades and change the weights. Your changes are kept in this browser; Brightspace and your instructor never see them.'),
+              h('div', { class: 'wi-bar' },
+                h('button', { type: 'button', class: 'btn wi-addbtn wi-desktop', onclick: addCategory }, '+ Add category'),
+                h('button', { type: 'button', class: 'btn wi-addbtn wi-desktop', onclick: () => addItemTo(0) }, '+ Add item'),
+                resetBtn,
+                g.system === 'Points' ? h('label', { class: 'wi-meta wi-desktop', title: 'For a syllabus that gives each category a percentage' }, h('input', { type: 'checkbox', checked: whatIf.weigh, onchange: (ev) => {
+                  whatIf.weigh = ev.target.checked;
+                  if (whatIf.weigh) for (const cg of whatIf.addedGroups) cg.weight ??= 10;
+                  keepPlan();
+                  ui.render();
+                } }), 'Weight the categories') : null))
           : null,
         table,
         gradescopeTable(course),
@@ -1503,14 +1594,9 @@
       ],
       side: [
         totalBox,
-        canEstimate ? ui.button(whatIf.on ? 'Revert to Actual Scores' : 'Show What-If Scores', () => {
+        canEstimate ? ui.button(whatIf.on ? 'Show Actual Scores' : 'Show What-If Scores', () => {
           whatIf.on = !whatIf.on;
-          whatIf.overrides = new Map();
-          if (!whatIf.on) {
-            whatIf.addedGroups = [];
-            whatIf.addedItems = [];
-            wiFocus = null;
-          }
+          wiFocus = null; // the changes themselves are kept, for the next time
           ui.render();
         }, 'wide') : null,
         canEstimate
@@ -1608,7 +1694,28 @@
   };
   const CRUMB = { ...LABEL, stream: 'Recent Activity' };
 
+  // What each section draws from, asked for alongside the course list rather than after it. The
+  // answers are shared with the section itself through the cache; a course the student is not in
+  // is refused, and nothing is shown for it.
+  const NEEDS = {
+    home: (id) => [data.modules(id), data.announcements(id), data.assignments(id)],
+    modules: (id) => [data.modules(id), data.assignments(id)],
+    announcements: (id) => [data.announcements(id)],
+    assignments: (id, item) => (item != null ? [data.assignment(id, item)] : [data.assignments(id), data.assignmentGroups(id)]),
+    quizzes: (id, item) => (item != null ? [data.quiz(id, item)] : [data.assignments(id)]),
+    discussions: (id, item) => (item != null ? [data.discussion(id, item)] : [data.assignments(id)]),
+    grades: (id) => [data.grades(id), data.assignments(id)],
+    people: (id) => [data.people(id)],
+    files: (id) => [data.files(id)],
+    syllabus: (id) => [data.syllabus(id), data.modules(id), data.assignments(id), data.syllabusLink(id)],
+    stream: (id) => [data.announcements(id)],
+  };
+  ui.prefetch = (id, section, item = null) => {
+    for (const p of (NEEDS[section] || (() => []))(id, item)) p.catch(() => {});
+  };
+
   ui.views.course = async (r) => {
+    ui.prefetch(r.courseId, r.section, r.itemId);
     const courses = await data.courses();
     const course = courses.find((c) => c.id === r.courseId);
     if (!course) return { title: 'Course not found', body: [ui.empty('That course is not in your course list.'), h('a', { href: '#/' }, 'Back to the Dashboard')] };

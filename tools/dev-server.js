@@ -1,6 +1,8 @@
 // Development server: runs the extension's content scripts against a made-up Brightspace,
 // so the interface can be opened in any browser without signing in.
-//   node tools/dev-server.js [port]      then open http://localhost:8765/d2l/home
+//   node tools/dev-server.js [port] [apiMs] [pageMs]   then open http://localhost:8765/d2l/home
+// apiMs, pageMs (optional): a delay for each API answer and each Brightspace page the wrapper
+// fetches, to see it as on a real network (Brightspace answers in roughly 60-200 ms).
 // Any /d2l/... page address works (course homes, grades, and so on). Add ?bsxtheme=dark
 // to preset the theme, or ?bsxdash=list|activity to preset the dashboard view.
 const http = require('http');
@@ -11,13 +13,15 @@ const statuses = []; // what pages reported back about themselves (see the page 
 
 const ext = path.join(__dirname, '..', 'extension');
 const port = Number(process.argv[2]) || 8765;
+const API_MS = Number(process.argv[3]) || 0;
+const PAGE_MS = Number(process.argv[4]) || API_MS;
 const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.gz': 'application/gzip' };
 
 // `real` is for a browser that has the extension itself loaded (tools/dev-extension.js):
 // the page then leaves the scripts to the extension.
 function page(real) {
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-  const scripts = real ? '' : manifest.content_scripts[0].js.map((f) => `<script src="/ext/${f}"></script>`).join('\n');
+  const scripts = real ? '' : [...manifest.content_scripts[0].js, 'vendor/confetti.browser.js'].map((f) => `<script src="/ext/${f}"></script>`).join('\n');
   return `<!doctype html><html><head><meta charset="utf-8"><title>Fake Brightspace</title>
 <style>body{margin:0;font:16px sans-serif;background:#eee}.banner{position:fixed;top:0;left:20%;right:20%;z-index:1000;background:#444;color:#fff;padding:24px;font-size:28px}</style>
 </head><body><div class="banner">Original Brightspace page</div>
@@ -26,6 +30,7 @@ function page(real) {
 // Stand-in for extension storage, backed by localStorage.
 (() => {
   const q = new URLSearchParams(location.search);
+  if (!q.get('bsxreal')) window.BSX_DEV_PAGE = true; // boot.js: do not stop this page, it loads the scripts
   if (q.get('bsxframe')) window.BSX_DEV_FRAME = true; // phone-width preview, see /__phone
   localStorage.setItem('XSRF.Token', 'dev-xsrf'); // Brightspace keeps its anti-forgery token here
   const preset = { theme: q.get('bsxtheme'), dash: q.get('bsxdash'), gradescope: q.get('bsxgs') ? true : null, wideCards: q.get('bsxwide') ? true : null, tasks: q.get('bsxtasks') ? true : null, ed: q.get('bsxed') ? { on: true, token: 'dev-token', region: 'us', map: {} } : null, edfinity: q.get('bsxedf') ? { on: true, map: {} } : null };
@@ -99,9 +104,18 @@ ${scripts}
 http
   .createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${port}`);
+    // The network delay (see apiMs, pageMs): API answers, and pages fetched by script (not the
+    // page the browser opens, nor the extension's own files).
+    const fetched = req.headers['sec-fetch-dest'] === 'empty' && url.pathname.startsWith('/d2l/');
+    const lag = !fetched ? 0 : url.pathname.startsWith('/d2l/api/') ? API_MS : PAGE_MS;
+    if (process.env.BSX_LOG && fetched) console.log(`${Date.now()} ${url.pathname}${url.search}`); // request timeline
     const send = (status, type, body) => {
-      res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
-      res.end(body);
+      const out = () => {
+        res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+        res.end(body);
+      };
+      if (lag) setTimeout(out, lag);
+      else out();
     };
     if (url.pathname === '/__status') {
       if (req.method === 'POST') {

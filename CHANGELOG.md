@@ -2,6 +2,19 @@
 
 All changes after **1.4.0** (`762f3f8`) through **1.5.24** (`40c275d`), newest first. Includes every intervening commit, including changes without a version bump, diagnostics, tests, packaging and documentation. Reverted behavior is retained here as release history. Version 1.4.0 itself is the baseline and is not included.
 
+## Unreleased
+
+- Added **Preload courses** (Account; on by default): your current courses' pages are read in the background after the first page is drawn, at most every 30 minutes, so they open from the saved copy.
+- Quizzes open in a new tab instead of inside the wrapper.
+- Confetti when an assignment is submitted (not when reduced motion is asked for).
+- Grades, What-If: every grade has a box to **count it or leave it out**; a grade left out is treated as if it were not in the gradebook (a drop rule picks another), and ticking a dropped or "not counted" one counts it without dropping another in its place. **Weights** can be changed for the course's own categories and for items outside categories, and a points course can be tried with **Weight the categories** (starting from each category's points). A list of weights that doesn't add up to 100% says so and counts in proportion.
+- What-If changes (scores, added categories and grades, weights, counted or left out) are now kept per course (`settings.gradePlans`). The button is now **Show Actual Scores** / **Show What-If Scores** and only switches the view; **Clear my changes** removes them. A typed score is dropped once the real grade changes.
+- Added a **Final grade released** notice: at the top of the Dashboard until opened or dismissed, and in What's New and Alerts (muted with "Grades and feedback"). A calculated final grade released while work is still due is a running total and is not announced; a changed final grade is. It adds one request per course to the Dashboard (`grades/final/values/myGradeValue`, already read by the Grades page).
+- Performance, page underneath: `src/boot.js` runs first and replaces Brightspace's own page with an empty one, so its scripts no longer run hidden under the wrapper and share the processor and network. Other Brightspace pages take the wrapper's address in place instead of loading the home page first. The **Brightspace** button reloads to show the original page.
+- Performance, first draw: one storage read, asked for before the other scripts are read, brings the preferences and the saved answers the same address was drawn from last time, so a page is drawn once, complete. The two main typefaces come inside a script (`src/fonts.js`, made by `tools/fonts.js`) instead of arriving after the first layout. Confetti is loaded only when it is fired; the text read from files only when a search needs it.
+- Performance, data: each saved answer has its own storage entry (`bsxA:<host>:<path>`), so one changed answer no longer rewrites them all, and all are void at once on signing out. Refusals are saved too. Preloading reads each item as soon as its list arrives and also covers grade schemes, groups, overdue work and the calendar month on screen with its neighbours. Up to 16 requests at once, with room kept for the page being opened.
+- Added `tools/bench-page.js` (page speed in a real Chromium) and `tools/bench-floor.js` (the same pages against an extension that only writes finished HTML).
+
 ## 1.7.1
 
 - Fixed for the Chrome Web Store's remotely hosted code rule: the bundled Tesseract.js files no longer contain their default jsDelivr (CDN) addresses, which now name the bundled files. The extension never used those defaults, so image and scanned PDF search works as before.

@@ -9,48 +9,11 @@
 //   #/courses/{id}[/{section}[/{item}]]        a course page or one item in it
 //   #brightspace            wrapper off, original page visible
 BSX.ui = (() => {
-  // Never inside a frame. (BSX_DEV_FRAME is set only by the dev server's phone-width preview;
-  // extension scripts run in their own world and never see it.)
-  if (window.top !== window && !globalThis.BSX_DEV_FRAME) return null;
-
-  // Which Brightspace page is this, and which wrapper page stands in for it?
-  function detectEntry(p, search) {
-    const ou = Number(new URLSearchParams(search).get('ou')) || null;
-    let m = p.match(/^\/d2l\/home(?:\/(\d+))?\/?$/);
-    if (m) return { kind: 'home', id: m[1] ? Number(m[1]) : null };
-    if (/^\/d2l\/lms\/grades\/my_grades\/main\.d2l$/i.test(p)) return { kind: 'grades', id: ou };
-    if (/^\/d2l\/lms\/dropbox\/(user\/folders_list|dropbox)\.d2l$/i.test(p)) return { kind: 'assignments', id: ou };
-    if (/^\/d2l\/lms\/news\/main\.d2l$/i.test(p)) return { kind: 'announcements', id: ou };
-    if (/^\/d2l\/lms\/quizzing\/user\/quizzes_list\.d2l$/i.test(p)) return { kind: 'quizzes', id: ou };
-    if (/^\/d2l\/lms\/classlist\/classlist\.d2l$/i.test(p)) return { kind: 'people', id: ou };
-    m = p.match(/^\/d2l\/le\/content\/(\d+)\/Home\/?$/i) || p.match(/^\/d2l\/le\/lessons\/(\d+)\/?$/i); // classic and newer Content
-    if (m) return { kind: 'modules', id: Number(m[1]) };
-    m = p.match(/^\/d2l\/le\/(\d+)\/discussions\/List\/?$/i);
-    if (m) return { kind: 'discussions', id: Number(m[1]) };
-    return null;
-  }
-  const entry = detectEntry(location.pathname, location.search);
+  // Which page this is, and whether the wrapper covers it, was decided in boot.js.
+  const boot = BSX.boot;
+  if (!boot || boot.leaving) return null;
+  const { detectEntry, RAW, QUIZ_PAGE, OFF, here, entry } = boot;
   const LAST = 'bsx.last'; // the wrapper page most recently shown, for the way back
-
-  // Every other Brightspace page opens inside the wrapper, in a frame under Canvas's
-  // navigation (see the "open" view). The page arriving here is stopped before it loads,
-  // so it is fetched once, by the frame. Sign-in pages, quiz attempts in progress, and a
-  // page the student asked to see without the wrapper are left as they are.
-  const RAW = /^\/d2l\/(login|logout|lp\/auth\/|api\/|lms\/quizzing\/user\/attempt\/)/i;
-  const here = location.pathname + location.search;
-  // Switched off with the Brightspace button: this tab stays on plain Brightspace, page after
-  // page, until the student picks "Canvas view" again.
-  let offMode = false;
-  try {
-    offMode = sessionStorage.getItem('bsx.off') === '1';
-  } catch {}
-  if (offMode && entry && location.hash !== '#brightspace') history.replaceState(null, '', `${here}#brightspace`);
-  if (!entry && location.pathname.startsWith('/d2l/') && !RAW.test(location.pathname) && !offMode && location.hash !== '#brightspace') {
-    // Go to the wrapper's own address with this page in its frame. (A browser will not load a
-    // frame at the same address as the page around it, so the wrapper cannot stay here.)
-    location.replace(`/d2l/home#/open?u=${encodeURIComponent(here)}`);
-    return null;
-  }
 
   // On Brightspace pages the wrapper leaves alone, offer a small way back to it.
   if (!entry) {
@@ -95,7 +58,6 @@ BSX.ui = (() => {
   }
 
   const { data, client } = BSX;
-  const OFF = '#brightspace';
   const DAY = 864e5;
   const COLORS = ['#0b874b', '#bd3c14', '#0374b5', '#8f3e97', '#d97900', '#4554a4', '#06a3b7', '#e71f63', '#65499d', '#177b63'];
   const SECTIONS = ['home', 'announcements', 'assignments', 'discussions', 'grades', 'people', 'files', 'syllabus', 'quizzes', 'modules', 'stream'];
@@ -220,9 +182,26 @@ BSX.ui = (() => {
   // ---- formatting ----------------------------------------------------------
   const num = (n) => (n == null ? '–' : String(Math.round(n * 100) / 100));
   const pct = (a, b) => (a == null || !b ? '' : `${num((a / b) * 100)}%`);
-  const F = (o) => new Intl.DateTimeFormat(undefined, o);
-  const fmt = { full: F({ month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }), time: F({ hour: 'numeric', minute: '2-digit' }), day: F({ weekday: 'long', month: 'long', day: 'numeric' }), short: F({ month: 'short', day: 'numeric' }), month: F({ month: 'long', year: 'numeric' }) };
+  // Each date format is made when first used (making one takes the browser longer than using it a
+  // hundred times). Times follow the browser's own 12/24-hour habit unless the student asks for
+  // 24-hour: applyClock drops the two that depend on it, so every page that holds `fmt` sees the
+  // new clock.
+  const FORMATS = { full: { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }, time: { hour: 'numeric', minute: '2-digit' }, day: { weekday: 'long', month: 'long', day: 'numeric' }, short: { month: 'short', day: 'numeric' }, month: { month: 'long', year: 'numeric' } };
+  const made = {};
+  const fmt = {};
+  for (const [k, o] of Object.entries(FORMATS)) {
+    Object.defineProperty(fmt, k, { enumerable: true, get: () => (made[k] ||= new Intl.DateTimeFormat(undefined, o.hour ? { ...o, hour12: settings.clock24 ? false : undefined } : o)) });
+  }
+  const applyClock = () => {
+    delete made.full;
+    delete made.time;
+  };
   const when = (iso) => (iso ? fmt.full.format(new Date(iso)).replace(',', ' at').replace(' at at', ' at') : '');
+  // The first and last moment of a month's six-week calendar page (Sunday first).
+  const monthGrid = (year, month) => {
+    const from = new Date(year, month, 1 - new Date(year, month, 1).getDay());
+    return [from, new Date(from.getFullYear(), from.getMonth(), from.getDate() + 42)];
+  };
   const dayKey = (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
   const bytes = (n) => (n == null ? '' : n < 1024 ? `${n} B` : n < 1048576 ? `${Math.round(n / 1024)} KB` : `${Math.round(n / 104857.6) / 10} MB`);
 
@@ -239,7 +218,7 @@ BSX.ui = (() => {
   async function loadSettings() {
     let legacyToken = '';
     try {
-      const saved = (await store?.get('bsx'))?.bsx;
+      const saved = ((await boot.early.stored) || (await store?.get('bsx')))?.bsx;
       if (saved) {
         if (THEMES.includes(saved.theme)) settings.theme = saved.theme;
         if (saved.courses && typeof saved.courses === 'object') settings.courses = { ...saved.courses };
@@ -249,6 +228,7 @@ BSX.ui = (() => {
         if (Array.isArray(saved.calHidden)) settings.calHidden = saved.calHidden.map(Number);
         if (Array.isArray(saved.hiddenCourses)) settings.hiddenCourses = saved.hiddenCourses.map(Number).filter((n) => !Number.isNaN(n));
         if (typeof saved.undated === 'boolean') settings.undated = saved.undated;
+        if (typeof saved.preload === 'boolean') settings.preload = saved.preload;
         if (['date', 'type'].includes(saved.asgBy)) settings.asgBy = saved.asgBy;
         if (Array.isArray(saved.todos)) settings.todos = saved.todos.filter((t) => t && typeof t.title === 'string' && t.id != null);
         if (saved.done && typeof saved.done === 'object') settings.done = { ...saved.done };
@@ -276,34 +256,37 @@ BSX.ui = (() => {
         if ([0, 5, 10].includes(saved.taskLimit)) settings.taskLimit = saved.taskLimit;
         if (typeof saved.clock24 === 'boolean') settings.clock24 = saved.clock24;
         if (typeof saved.fileText === 'boolean') settings.fileText = saved.fileText;
+        // gradePlans: the student's What-If changes per course (cleaned by BSX.gradetools.cleanPlan).
+        if (saved.gradePlans && typeof saved.gradePlans === 'object') settings.gradePlans = Object.fromEntries(Object.entries(saved.gradePlans).map(([id, p]) => [id, BSX.gradetools.cleanPlan(p)]).filter(([, p]) => p));
         // gpa: the GPA calculator's typed credit hours per course and prior GPA (cleaned by BSX.gpa.clean).
         if (saved.gpa && typeof saved.gpa === 'object' && BSX.gpa && BSX.gpa.clean) settings.gpa = BSX.gpa.clean(saved.gpa);
       }
     } catch {}
-    try {
-      const runtime = (globalThis.browser || globalThis.chrome)?.runtime;
-      if (legacyToken && runtime?.sendMessage) {
-        const res = await Promise.resolve(runtime.sendMessage({ type: 'bsx-ed-save', token: legacyToken, region: settings.ed.region })).catch(() => null);
-        if (res && res.ok) {
-          settings.ed.hasToken = true;
-          delete settings.ed.token;
-          saveSettings();
-        } else {
-          settings.ed.hasToken = true;
-        }
-      } else if (runtime?.sendMessage) {
-        const res = await Promise.resolve(runtime.sendMessage({ type: 'bsx-ed-has' })).catch(() => null);
-        if (res && typeof res.hasToken === 'boolean') settings.ed.hasToken = res.hasToken;
+    // A token saved the old way is moved by the background script before anything can save over it.
+    if (legacyToken) {
+      settings.ed.hasToken = true;
+      const res = await askBackground({ type: 'bsx-ed-save', token: legacyToken, region: settings.ed.region });
+      if (res && res.ok) {
+        delete settings.ed.token;
+        saveSettings();
       }
-    } catch {}
+    }
     applyClock();
   }
-  // Times follow the browser's own 12/24-hour habit unless the student asks for 24-hour.
-  // The formats are changed in place so every page that holds `fmt` sees the new clock.
-  function applyClock() {
-    const hour12 = settings.clock24 ? false : undefined;
-    fmt.full = F({ month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12 });
-    fmt.time = F({ hour: 'numeric', minute: '2-digit', hour12 });
+  const askBackground = async (msg) => {
+    try {
+      return await (globalThis.browser || globalThis.chrome)?.runtime?.sendMessage(msg);
+    } catch {
+      return null;
+    }
+  };
+  // Is an Ed token really stored? The preferences remember the answer, so this only corrects them.
+  // Asked after the page is drawn: a background script that has gone to sleep takes a while to start.
+  async function checkEdToken() {
+    const res = await askBackground({ type: 'bsx-ed-has' });
+    if (!res || typeof res.hasToken !== 'boolean' || res.hasToken === settings.ed.hasToken) return;
+    settings.ed.hasToken = res.hasToken;
+    if (settings.ed.on || route().view === 'connections') render();
   }
   function saveSettings() {
     try {
@@ -630,7 +613,7 @@ BSX.ui = (() => {
         box.replaceChildren(...(built.length ? built : [h('div', { class: 'muted small pad' }, 'Nothing for now.')]));
         // A page redrawn in place (ticking an item, changing a setting) keeps its scroll position
         // even though this block arrived after the redraw.
-        if (box.isConnected && frame && keepScroll != null) frame.main.scrollTop = keepScroll;
+        holdScroll();
       })
       .catch((e) => {
         if (!box.isConnected || optional) return;
@@ -683,6 +666,17 @@ BSX.ui = (() => {
   let lastHash = null;
   let keepScroll = null; // scroll position to hold while late blocks arrive after an in-place redraw
   let keepTimer = 0;
+  // Is the page scrolled down at all? Asking for or setting the position makes the browser lay the
+  // page out on the spot, so that is only done when it matters, and once a frame while blocks arrive.
+  let scrolled = false;
+  let holding = 0;
+  function holdScroll() {
+    if (keepScroll == null || holding) return;
+    holding = requestAnimationFrame(() => {
+      holding = 0;
+      if (frame && keepScroll != null) frame.main.scrollTop = keepScroll;
+    });
+  }
   // The tab title follows the wrapper page. Brightspace sets its own title while the page
   // loads, so remember that one (for when the wrapper is switched off) and put ours back.
   let originalTitle = document.title;
@@ -728,6 +722,7 @@ BSX.ui = (() => {
     if (BSX.edfinity) BSX.edfinity.clear();
     workRuns.clear(); // a run begun before Refresh would hand back the old answers
     render();
+    if (BSX.warmup) BSX.warmup.start({ force: true }); // read everything again, behind the page
   };
   // The Edfinity reader on or off. On asks for edfinity.com access (on an extension page) when
   // the browser has not allowed it yet; off deletes everything the reader kept.
@@ -785,9 +780,29 @@ BSX.ui = (() => {
     openRaw(target);
   };
 
+  // A plain click on a link to a quiz page (see QUIZ_PAGE) opens it in a new tab: the link is
+  // given target=_blank before the browser follows it. Returns true when it did.
+  function quizInNewTab(ev, base) {
+    if (ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return false;
+    const a = ev.composedPath().find((el) => el && el.tagName === 'A');
+    if (!a || !a.href || a.hasAttribute('download')) return false;
+    let u;
+    try {
+      u = new URL(a.href, base);
+    } catch {
+      return false;
+    }
+    if (u.origin !== location.origin || !QUIZ_PAGE.test(u.pathname)) return false;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    return true;
+  }
+
   // Brightspace links clicked inside the wrapper open in the wrapper's frame view instead of
-  // leaving it. Downloads, API files and links meant for a new tab are left alone.
+  // leaving it. Quiz pages open in a new tab. Downloads, API files and links meant for a new
+  // tab are left alone.
   function interceptLinks(ev) {
+    if (quizInNewTab(ev, location.href)) return;
     if (ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
     const a = ev.composedPath().find((el) => el && el.tagName === 'A');
     if (!a || !a.href || a.target === '_blank' || a.hasAttribute('download')) return;
@@ -825,6 +840,17 @@ BSX.ui = (() => {
       } catch {
         return; // another site (a tool or the sign-in page): leave it be
       }
+      // A quiz's summary page reached inside the frame (a link Brightspace opens by script):
+      // show the wrapper's page for the quiz instead, whose Take the Quiz button opens a new
+      // tab. No tab is opened here, without a click: a blocked or doubled pop-up could leave
+      // a timed attempt open twice. An attempt that starts in the frame still takes over this tab.
+      if (/^\/d2l\/lms\/quizzing\/user\/quiz_summary\.d2l$/i.test(f.contentWindow.location.pathname)) {
+        const q = new URLSearchParams(f.contentWindow.location.search);
+        if (q.get('ou') && q.get('qi')) {
+          location.hash = courseHref(q.get('ou'), 'quizzes', q.get('qi'));
+          return;
+        }
+      }
       if (RAW.test(path)) return location.assign(path); // sign-in, quiz attempt, or other raw page: open at the top
       const target = detectEntry(f.contentWindow.location.pathname, f.contentWindow.location.search);
       if (target && path !== r.u) return location.assign(path); // a page the wrapper replaces
@@ -832,6 +858,11 @@ BSX.ui = (() => {
       const t = (doc.title || '').replace(/\s*-\s*[^-]*$/, '').trim();
       title.textContent = t || 'Brightspace';
       if (t) setTitle(t);
+      // Quiz links inside the framed page open in a new tab too.
+      if (!doc.bsxQuizLinks) {
+        doc.bsxQuizLinks = true;
+        doc.addEventListener('click', (ev) => quizInNewTab(ev, doc.baseURI), true);
+      }
       // Hide Brightspace's own header and navigation bar inside the frame.
       for (const el of doc.querySelectorAll('d2l-navigation, header > nav, .d2l-navigation-s, .d2l-navigation-s-header')) el.style.setProperty('display', 'none', 'important');
     });
@@ -905,6 +936,9 @@ BSX.ui = (() => {
       h('div', { class: 'traylabel' }, 'Undated readings in To Do'),
       h('div', { class: 'seg' }, [true, false].map((on) => h('button', { type: 'button', class: (settings.undated !== false) === on ? 'on' : null, onclick: () => { settings.undated = on; saveSettings(); render(); openTray('account'); } }, on ? 'Show' : 'Off'))),
       h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'Readings and pages with no due date that you have not opened yet, in a \u201cNo due date\u201d group under To Do, for this term\u2019s courses.'),
+      h('div', { class: 'traylabel' }, 'Preload courses'),
+      h('div', { class: 'seg' }, [true, false].map((on) => h('button', { type: 'button', class: (settings.preload !== false) === on ? 'on' : null, onclick: () => { settings.preload = on; saveSettings(); if (BSX.warmup) (on ? BSX.warmup.start({ force: true }) : BSX.warmup.stop()); openTray('account'); } }, on ? 'On' : 'Off'))),
+      h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'Reads your current courses\u2019 pages in the background once a page has loaded, so they open at once, even the first time. Uses more requests to Brightspace.'),
       h('div', { class: 'traylabel' }, 'Search inside files'),
       h('div', { class: 'seg' }, [false, true].map((on) => h('button', { type: 'button', class: Boolean(settings.fileText) === on ? 'on' : null, onclick: () => { settings.fileText = on; saveSettings(); if (!on && BSX.filetext) BSX.filetext.forget(); openTray('account'); } }, on ? 'Read them' : 'Off'))),
       h('p', { class: 'muted small', style: 'margin:8px 4px 0' }, 'When on, search (s) also finds words inside your courses\u2019 PDFs and images. They are read on this computer, scans with OCR, starting the next time you search; nothing is sent anywhere. Off deletes the text it kept.'),
@@ -958,6 +992,8 @@ BSX.ui = (() => {
     const app = h('div', { class: 'app', 'data-theme': settings.theme }, rail, tray, main);
     main.addEventListener('click', () => state.tray && openTray(null));
     main.addEventListener('click', animateDetails);
+    scrolled = false;
+    main.addEventListener('scroll', () => (scrolled = main.scrollTop > 0), { passive: true });
     for (const type of ['wheel', 'touchmove', 'keydown']) main.addEventListener(type, () => (keepScroll = null), { passive: true });
     frame = { app, rail, tray, main };
     mount.replaceChildren(app);
@@ -1028,7 +1064,7 @@ BSX.ui = (() => {
       if (on) el.style.setProperty('overflow', 'hidden', 'important');
       else el.style.removeProperty('overflow');
     }
-    if (on) window.scrollTo(0, 0);
+    if (on && !boot.stopped) window.scrollTo(0, 0); // a stopped page is empty: nothing to scroll
   }
 
   // Printing: show only the wrapper, and let the page grow past one screen (styles.js lays it out
@@ -1050,6 +1086,9 @@ BSX.ui = (() => {
     lockPage(r.view !== 'off');
 
     if (r.view === 'off') {
+      // Brightspace's page was stopped to make way for the wrapper (boot.js): load it now. The
+      // address already says to leave it alone.
+      if (boot.stopped) return location.reload();
       frame = null;
       ourTitle = null;
       if (originalTitle) document.title = originalTitle;
@@ -1066,7 +1105,7 @@ BSX.ui = (() => {
     frame.app.setAttribute('data-overlay', settings.overlay === false ? 'off' : 'on');
     frame.app.setAttribute('data-wide', settings.wideCards ? 'on' : 'off');
     const sameRoute = location.hash === lastHash;
-    const scroll = sameRoute ? frame.main.scrollTop : 0;
+    const scroll = sameRoute && scrolled ? frame.main.scrollTop : 0;
     if (!sameRoute && state.tray) openTray(null);
     frame.rail.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('on', a.dataset.nav === r.nav));
 
@@ -1077,6 +1116,7 @@ BSX.ui = (() => {
           history.replaceState(null, '', '#/');
           return render();
         }
+        if (entry.id && BSX.ui.prefetch) BSX.ui.prefetch(entry.id, entry.kind); // alongside the course list
         const courses = entry.id ? await data.courses() : [];
         if (id !== renderId) return;
         const known = courses.some((c) => c.id === entry.id);
@@ -1088,9 +1128,10 @@ BSX.ui = (() => {
       }
       const page = await views[r.view](r);
       if (id !== renderId) return;
+      if (scrolled && !scroll) frame.main.scrollTop = 0; // before the new page goes in: no layout is due yet
       frame.main.replaceChildren(...pageNodes(page, sameRoute));
-      frame.main.scrollTop = scroll;
-      keepScroll = sameRoute ? scroll : null;
+      if (scroll) frame.main.scrollTop = scroll;
+      keepScroll = scroll || null;
       clearTimeout(keepTimer);
       keepTimer = setTimeout(() => (keepScroll = null), 4000);
       lastHash = location.hash;
@@ -1098,27 +1139,52 @@ BSX.ui = (() => {
       try {
         sessionStorage.setItem(LAST, location.pathname + location.search + location.hash);
       } catch {}
+      if (BSX.warmup) BSX.warmup.start(); // once per page load, after the first page is drawn (warmup.js)
     } catch (e) {
       if (id === renderId && frame) frame.main.replaceChildren(errorBox(e));
     }
   }
 
+  // Brightspace's own tab icon: the page that names it was stopped (boot.js), so its address is read
+  // from Brightspace's page once a week, in the background, and kept.
+  async function siteIcon() {
+    if (!boot.stopped || !client.background) return;
+    const courses = focusCourses(await data.courses());
+    if (!courses.length) return;
+    const href = await client.background.keep('icon', async () => {
+      const html = await client.background.page(`/d2l/home/${courses[0].id}`); // preloading reads it too
+      const link = new DOMParser().parseFromString(html, 'text/html').querySelector('link[rel~="icon" i][href]');
+      return link ? link.getAttribute('href') : '';
+    }, { maxAge: 7 * DAY });
+    const url = href && webHref(href);
+    if (url && document.head && !document.head.querySelector('link[rel~="icon" i]')) document.head.append(h('link', { rel: 'icon', href: url }));
+  }
+
   // ---- typeface ------------------------------------------------------------
   // Canvas is set in Lato. The bundled files (SIL Open Font Licence, see fonts/) are read as
-  // bytes and added with the FontFace API, which the page's font policy does not block.
+  // bytes and added with the FontFace API, which the page's font policy does not block. The two
+  // most text is set in come with the scripts (fonts.js), so they are ready before anything is
+  // laid out; waiting for their files would have every page laid out twice.
   async function loadFonts() {
     if (!globalThis.FontFace || !document.fonts) return;
     const runtime = (globalThis.browser || globalThis.chrome)?.runtime;
     const url = (f) => (runtime && runtime.getURL ? runtime.getURL(`fonts/${f}`) : `/ext/fonts/${f}`);
-    const faces = [['300', 'normal'], ['400', 'normal'], ['400', 'italic'], ['700', 'normal'], ['700', 'italic']];
-    await Promise.all(faces.map(async ([weight, style]) => {
+    const add = (bytes, weight, style) => {
+      const face = new FontFace('BSX Lato', bytes, { weight, style });
+      document.fonts.add(face);
+      return face.load();
+    };
+    const load = async (weight, style) => {
       try {
-        const bytes = await (await fetch(url(`lato-${weight}-${style}.woff2`))).arrayBuffer();
-        const face = new FontFace('BSX Lato', bytes, { weight, style });
-        await face.load();
-        document.fonts.add(face);
+        const packed = BSX.lato?.[`${weight}-${style}`];
+        if (packed) await add(Uint8Array.fromBase64 ? Uint8Array.fromBase64(packed) : Uint8Array.from(atob(packed), (c) => c.charCodeAt(0)), weight, style);
+        else await add(await (await fetch(url(`lato-${weight}-${style}.woff2`))).arrayBuffer(), weight, style);
       } catch {}
-    }));
+    };
+    await Promise.all([load('400', 'normal'), load('700', 'normal')]);
+    // The ones only a few words are set in, once the page has been drawn.
+    await new Promise((r) => setTimeout(r, 1000));
+    for (const [weight, style] of [['300', 'normal'], ['400', 'italic'], ['700', 'italic']]) await load(weight, style);
   }
   let fontsWanted = false;
   const wantFonts = () => {
@@ -1337,12 +1403,20 @@ BSX.ui = (() => {
     });
     loadSettings().then(() => {
       render();
-      setTimeout(updateBadge, 3000);
+      setTimeout(checkEdToken, 500);
+      setTimeout(() => siteIcon().catch(() => {}), 500);
+      // Once the first page is complete, and still the one on screen: note what it was drawn from.
+      let moved = false;
+      window.addEventListener('hashchange', () => (moved = true), { once: true });
+      setTimeout(() => {
+        if (!moved) client.noteFirst();
+        updateBadge();
+      }, 3000);
     });
   }
 
   return {
-    h, ic, safeHref, webHref, cleanHtml, prose, plainOf, clip, num, pct, fmt, applyClock, when, dayKey, bytes, DAY, COLORS,
+    h, ic, safeHref, webHref, cleanHtml, prose, plainOf, clip, num, pct, fmt, applyClock, when, dayKey, monthGrid, bytes, DAY, COLORS,
     settings, saveSettings, colorOf, nameOf, focusCourses, shownCourses, isHiddenCourse, hideCourse, state,
     keyOf, isDone, isDismissed, setFlag, personalItems, todoDialog, itemLink, externalWork, alsoOn, alsoChips, setLink, sameWork, workKey, outsideAnnouncements, edStatus: () => edState, edfinityStatus: () => edfinityState, setEdfinity, folded,
     courseHref, itemHref, wrapHref, bs, PLURAL,

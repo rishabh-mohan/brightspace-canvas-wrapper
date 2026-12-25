@@ -24,6 +24,11 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: true });
     return undefined;
   }
+  // The confetti library, for the page that asks (see confetti() in src/ui-dashboard.js).
+  if (msg && msg.type === 'bsx-confetti' && sender && sender.id === api.runtime.id && sender.tab) {
+    api.scripting.executeScript({ target: { tabId: sender.tab.id }, files: ['vendor/confetti.browser.js'] }).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
+    return true;
+  }
   // Firefox does not grant site access to a temporary add-on by itself: this opens a page
   // where one click asks for gradescope.com (a permission request needs a click on an
   // extension page, not on Brightspace).

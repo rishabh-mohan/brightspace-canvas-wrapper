@@ -19,11 +19,12 @@ If you switch them on, it also reads:
 
 Everything is stored in your own browser, using the browser's extension storage:
 
-- your settings, pins, nicknames and course colours, including the credit hours and earlier GPA you enter in the GPA calculator;
+- your settings, pins, nicknames and course colours, including the credit hours and earlier GPA you enter in the GPA calculator, and your What-If changes in Grades (typed scores, added categories and grades, weights, and what you count or leave out). These stay after you sign out; **Clear my changes** on a course's Grades page removes that course's What-If changes;
 - your own To Do items and ticked-off tasks;
 - your Ed API token, if you add one;
-- recent Brightspace pages and answers, kept so pages load faster. Signing out of Brightspace clears these;
-- a snapshot of each course from your last visit (item ids, dates and scores; feedback comments only as a short hash, never titles or text), so What's New can show what changed. Signing out of Brightspace clears it;
+- recent Brightspace pages and answers, kept so pages load faster. With Preload courses on (Account; on by default), your current courses' pages are read from Brightspace in the background so they are ready before you open them. The time of the last preload is kept, so it is not repeated more than every 30 minutes. Signing out of Brightspace clears these;
+- facts about your school's Brightspace site (its API version numbers, how many requests it takes at once, whether it allows some requests). They say nothing about you and stay after you sign out. The version numbers, and the list of addresses the last few pages were drawn from (cleared on signing out; no answers), are kept in the Brightspace site's own browser storage so they can be read without waiting;
+- a snapshot of each course from your last visit (item ids, dates and scores, including a released final grade; feedback comments only as a short hash, never titles or text), so What's New can show what changed. Signing out of Brightspace clears it;
 - if you turn on Reminders: your reminder settings, the upcoming deadlines they use (title, course, due date and link), a list of reminders already shown so none is shown twice, and the link each notification opens. Turning Reminders off, or signing out of Brightspace, clears all but the settings;
 - the text read from your course files, if you turn on Search inside files. Turning it off, or signing out of Brightspace, clears it;
 - the Edfinity courses and assignments it read, if you turn on Edfinity. Turning it off, or signing out of Brightspace, clears them.

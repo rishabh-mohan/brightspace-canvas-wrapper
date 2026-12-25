@@ -33,13 +33,15 @@ BSX.filetext = (() => {
   const activeAborts = new Set();
 
   let saved = new Map(); // key -> { at, text, ocr }
-  const ready = (async () => {
+  // Read when a search first needs it, not on every page: it can be many megabytes.
+  let loading = null;
+  const load = () => (loading ||= (async () => {
     try {
       const v = (await store?.get(KEY))?.[KEY];
       if (resetGen !== 0) return;
       if (v && typeof v === 'object') for (const [k, e] of Object.entries(v)) if (e && typeof e.text === 'string') saved.set(k, e);
     } catch {}
-  })();
+  })());
 
   const isQuotaError = (e) => e?.name === 'QuotaExceededError' || /QuotaExceeded|QUOTA_BYTES|quota/i.test(String(e?.message || e));
   function snapshot() {
@@ -243,7 +245,7 @@ BSX.filetext = (() => {
   let running = null;
   async function index(files, { onEach = () => {}, onProgress = () => {} } = {}) {
     const myGen = gen;
-    await ready;
+    await load();
     if (myGen !== gen) return;
     const todo = files.filter(({ course, item }) => kindOf(item) && item.file_url && !saved.has(keyOf(course, item)));
     while (running) {
@@ -312,7 +314,7 @@ BSX.filetext = (() => {
 
   // How many of these files can be read, and how many still need reading.
   async function status(files) {
-    await ready;
+    await load();
     const readable = files.filter(({ item }) => kindOf(item) && item.file_url);
     return { readable: readable.length, todo: readable.filter(({ course, item }) => !saved.has(keyOf(course, item))).length };
   }
@@ -347,5 +349,5 @@ BSX.filetext = (() => {
     }
   }
 
-  return { kindOf, textOf, index, status, stop, forget, ready };
+  return { kindOf, textOf, index, status, stop, forget, get ready() { return load(); } };
 })();

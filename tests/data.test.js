@@ -65,6 +65,7 @@ vm.createContext(ctx);
 for (const f of ['src/client.js', 'src/data.js', 'src/gradescope.js', 'src/ed.js']) vm.runInContext(fs.readFileSync(path.join(ext, f), 'utf8'), ctx, { filename: f });
 
 const assert = require('assert');
+const { fakeStorage } = require('./fake-storage');
 (async () => {
   const { data } = ctx.BSX;
   const courses = await data.courses();
@@ -455,8 +456,8 @@ const assert = require('assert');
   const stored = { [savedKey]: { entries: {
     '/d2l/api/versions/': { at: Date.now(), json: JSON.stringify([{ ProductCode: 'lp', LatestVersion: '1.64' }, { ProductCode: 'le', LatestVersion: '1.100' }]) },
     '/d2l/api/lp/1.64/users/whoami': { at: Date.now(), json: JSON.stringify({ Identifier: '42', FirstName: 'Old' }) } } } };
-  let written = null;
-  const ctx2 = { ...ctx, BSX: undefined, chrome: { storage: { local: { get: async (k) => ({ [k]: stored[k] }), set: async (o) => (written = o) } } } };
+  const kept = fakeStorage(stored); // saved by version 1.7.1, as one value: moved to an entry per answer
+  const ctx2 = { ...ctx, BSX: undefined, chrome: { storage: { local: kept } } };
   ctx2.globalThis = ctx2;
   vm.createContext(ctx2);
   vm.runInContext(fs.readFileSync(path.join(ext, 'src/client.js'), 'utf8'), ctx2, { filename: 'client.js' });
@@ -467,17 +468,25 @@ const assert = require('assert');
   await new Promise((r) => setTimeout(r, 1500));
   assert.strictEqual(redraws, 1, 'one redraw once the real answer arrived');
   assert.strictEqual((await ctx2.BSX.data.me()).name, 'A');
-  assert.ok(written && written[savedKey].entries['/d2l/api/lp/1.64/users/whoami'].json.includes('"A"'), 'real answer saved for next time');
-  assert.ok(written[savedKey].entries['/d2l/api/versions/'], 'an unchanged answer stays saved');
-  assert.strictEqual(written[savedKey].userId, '42', 'userId persisted alongside entries');
+  assert.ok(kept.answers()['/d2l/api/lp/1.64/users/whoami'].json.includes('"A"'), 'real answer saved for next time');
+  assert.ok(kept.answers()['/d2l/api/versions/'], 'an unchanged answer stays saved');
+  assert.strictEqual(kept.all['bsxUser:x.brightspace.com'].id, '42', 'whose answers they are is kept with them');
+  assert.ok(!(savedKey in kept.all), 'the old single value is gone once moved');
+  // A quiz summary page's attempt count is saved too, so it is not fetched again on every visit.
+  const qs = await ctx2.BSX.data.quizAttempts(10, 7);
+  assert.strictEqual(qs.attempts_used, 1);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.strictEqual(JSON.parse(kept.answers()['keep:quizsum:10:7'].json).attempts_used, 1, 'quiz summary kept');
   // Signing out drops the saved answers, the What's New snapshots, the reminder hand-off and
   // what the Edfinity reader kept.
-  let removed = null;
-  ctx2.chrome.storage.local.remove = async (keys) => (removed = keys);
+  const others = ['bsxSeen:x.brightspace.com', 'bsxDeadlines', 'bsxNotified', 'bsxNotifyUrls', 'bsxEdfinity', 'bsxRead:x.brightspace.com', 'bsxWarm:x.brightspace.com'];
+  for (const k of others) kept.all[k] = 1;
+  assert.ok(Object.keys(kept.answers()).length > 0);
   ctx2.BSX.client.forget();
-  assert.deepStrictEqual([...removed], ['bsxSeen:x.brightspace.com', 'bsxDeadlines', 'bsxNotified', 'bsxNotifyUrls', 'bsxEdfinity', 'bsxRead:x.brightspace.com']);
+  assert.deepStrictEqual(kept.answers(), {}, 'every saved answer is void at once, before any is deleted');
   await new Promise((r) => setTimeout(r, 1100));
-  assert.deepStrictEqual(Object.keys(written[savedKey].entries), [], 'saved answers cleared');
+  assert.deepStrictEqual(Object.keys(kept.all).sort(), ['bsxSite:x.brightspace.com', 'bsxUser:x.brightspace.com'], 'and then deleted, with everything else about the student');
+  assert.strictEqual(kept.all['bsxUser:x.brightspace.com'].id, null);
 
   // ---- withWhatIf: Points, Weighted (equal & by-points), drop rules, custom categories ----
   // 1) Points: adding custom item to existing group & creating custom category without mutating g.
@@ -558,6 +567,42 @@ const assert = require('assert');
   assert.deepStrictEqual(Array.from(data.dropped(wDropWi, new Map([['wi-l4', 0]]))), ['wi-l4'], 'low custom item is dropped by rule');
   const wDropEst = data.estimate(wDropWi, new Map([['wi-l4', 10]])); // drops L1(2), keeps 9,8,10 -> 90% of 30 = 27
   assert.ok(Math.abs(wDropEst.score - 27) < 1e-9 && Math.abs(wDropEst.points_possible - 30) < 1e-9, `custom drop-rule estimate: ${wDropEst.score}/${wDropEst.points_possible}`);
+
+  // 4b) The student's own rules: count or ignore a grade, other weights, a points course weighted.
+  const near = (e, score, of, msg) => assert.ok(e && Math.abs(e.score - score) < 1e-9 && Math.abs(e.points_possible - of) < 1e-9, `${msg}: ${e && e.score}/${e && e.points_possible}`);
+  const it = (id, score, extra = {}) => ({ id, name: `I${id}`, type: 'Numeric', points_possible: 10, group_weight: 30, distribution: 2, value: { score, points_possible: 10, weighted_score: score, weighted_possible: 10 }, ...extra });
+  const labs = (items, drop = 1) => ({ system: 'Weighted', groups: [
+    { id: 3, name: 'Labs', weight: 30, drop_lowest: drop, distribution: 2, items },
+    { id: 4, name: 'Exams', weight: 70, drop_lowest: 0, distribution: 2, value: { score: 50, points_possible: 100, weighted_score: 35, weighted_possible: 70 }, items: [{ ...it(41, 50), points_possible: 100, group_weight: 70, value: { score: 50, points_possible: 100, weighted_score: 35, weighted_possible: 70 } }] },
+  ] });
+  const plainLabs = labs([it(31, 2), it(32, 9), it(33, 7)]);
+  near(data.estimate(plainLabs), 24 + 35, 100, 'rule drops the 2');
+  near(data.estimate(data.withWhatIf(plainLabs, { counted: { 31: true } })), 18 + 35, 100, 'counting the dropped one: nothing dropped in its place');
+  const ignored = data.withWhatIf(plainLabs, { counted: { 32: false } });
+  near(data.estimate(ignored), 21 + 35, 100, 'ignoring the 9: the rule still drops the 2');
+  assert.strictEqual(data.whyNot({ ...ignored, count_excluded: true }, ignored.groups[0].items[1]), 'You left this out. Tick its box to count it.', 'ignored even when "not counted" items are counted');
+  assert.strictEqual(plainLabs.groups[0].items[1].excluded, undefined, 'the gradebook itself is untouched');
+  const byBs = labs([it(31, 2, { marked_dropped: true, peer_wp: 15, value: { score: 2, points_possible: 10, weighted_score: 0, weighted_possible: 0 } }), it(32, 9, { value: { score: 9, points_possible: 10, weighted_score: 13.5, weighted_possible: 15 } }), it(33, 7, { value: { score: 7, points_possible: 10, weighted_score: 10.5, weighted_possible: 15 } })]);
+  near(data.estimate(byBs), 24 + 35, 100, 'Brightspace dropped the 2');
+  near(data.estimate(data.withWhatIf(byBs, { counted: { 31: true } })), 18 + 35, 100, 'counting one Brightspace dropped, at its neighbours’ share');
+  near(data.estimate(data.withWhatIf(byBs, { counted: { 31: false } })), 27 + 35, 100, 'ignoring the dropped one: the rule picks the next');
+  const notCounted = labs([it(31, 2, { excluded: true }), it(32, 9), it(33, 7)], 0);
+  near(data.estimate(data.withWhatIf(notCounted, { counted: { 31: true } })), 18 + 35, 100, 'a "not counted" grade counted');
+  near(data.estimate(data.withWhatIf(plainLabs, { weights: { 3: 60, 4: 40 } })), 48 + 20, 100, 'other weights');
+  near(data.estimate(data.withWhatIf(plainLabs, { weights: { 4: 0 } })), 24, 30, 'a weight of 0 leaves the category out');
+  near(data.estimate(data.withWhatIf(plainLabs, { counted: { 31: false, 32: false, 33: false } })), 35, 70, 'a category with everything ignored');
+  const ptsCourse = { system: 'Points', groups: [
+    { id: 1, name: 'HW', weight: null, items: [it(1, 5, { group_weight: null }), it(2, 10, { group_weight: null })] },
+    { id: 0, name: null, weight: null, items: [it(3, 8, { group_weight: null })] },
+  ] };
+  assert.deepEqual({ ...data.pointShares(ptsCourse) }, { 0: 33.3, 1: 66.7 });
+  near(data.estimate(data.withWhatIf(ptsCourse, {})), 23, 30, 'points as they are');
+  const asWeighted = data.withWhatIf(ptsCourse, { weigh: true, weights: { 1: 20, 0: 80 } });
+  assert.strictEqual(asWeighted.system, 'Weighted');
+  near(data.estimate(asWeighted), 15 + 64, 100, 'a points course weighted 20/80');
+  const loose = { system: 'Weighted', groups: [{ id: 0, name: null, weight: null, items: [it(1, 5, { group_weight: null, distribution: null, weight: 40, value: { score: 5, points_possible: 10, weighted_score: 20, weighted_possible: 40 } }), it(2, 10, { group_weight: null, distribution: null, weight: 60, value: { score: 10, points_possible: 10, weighted_score: 60, weighted_possible: 60 } })] }] };
+  near(data.estimate(data.withWhatIf(loose, { weights: { 'item:1': 10 } })), 65, 70, 'an item outside categories, weighted anew');
+  near(data.estimate(data.withWhatIf(loose, { weights: { 'item:1': 0 } })), 60, 60, 'and left out at 0');
 
   // 5) Bonus items in Weighted without distortion (partial grading + drop scaling) and bonus-only group not erased.
   const wBonus = {
@@ -729,13 +774,14 @@ const assert = require('assert');
       },
     },
   };
+  const cKept = fakeStorage(cStore);
   const cCtx = {
     ...ctx,
     BSX: undefined,
     localStorage: { getItem: () => null },
     chrome: { storage: { local: {
-      get: async (k) => ({ [k]: cStore[k] }),
-      set: async (o) => { forgottenWrites.push(o[savedKey]); },
+      ...cKept,
+      set: async (o) => { forgottenWrites.push(o); return cKept.set(o); },
     } } },
     fetch: async (p, opts = {}) => {
       if (p === '/d2l/api/versions/') return { ok: true, status: 200, json: async () => routes[p] };
@@ -772,18 +818,19 @@ const assert = require('assert');
   // send() throws 401 on login redirect HTML and uses xsrf-tokens fallback; calls forget() immediately.
   await assert.rejects(() => cCtx.BSX.client.send('login-html', { body: '{}', type: 'application/json' }), (e) => e.status === 401);
   assert.strictEqual(xsrfFetched, true, 'token() fell back to /d2l/lp/auth/xsrf-tokens');
-  assert.ok(forgottenWrites.some((w) => w && Object.keys(w.entries || {}).length === 0), 'forget() flushed empty entries immediately');
+  assert.ok(forgottenWrites.some((w) => w['bsxUser:x.brightspace.com'] && w['bsxUser:x.brightspace.com'].id === null), 'forget() voided the saved answers immediately');
   await assert.rejects(() => cCtx.BSX.client.send('html-only', { body: '{}', type: 'application/json' }), (e) => e.status === 401);
 
   // Shared-browser user change triggers forget() when fresh whoami returns a different Identifier.
   const uWrites = [];
   let uRedraws = 0;
+  const uKept = fakeStorage(cStore);
   const uCtx = {
     ...cCtx,
     BSX: undefined,
     chrome: { storage: { local: {
-      get: async (k) => ({ [k]: cStore[k] }),
-      set: async (o) => { uWrites.push(o[savedKey]); },
+      ...uKept,
+      set: async (o) => { uWrites.push(o); return uKept.set(o); },
     } } },
   };
   uCtx.globalThis = uCtx;
@@ -792,7 +839,11 @@ const assert = require('assert');
   uCtx.BSX.client.onChange(() => uRedraws++);
   assert.strictEqual((await uCtx.BSX.client.lp('users/whoami')).Identifier, '42');
   await new Promise((r) => setTimeout(r, 400));
-  assert.ok(uWrites.some((w) => w && Object.keys(w.entries || {}).length === 0), 'user change triggered immediate forget() flush');
+  assert.ok(uWrites.some((w) => w['bsxUser:x.brightspace.com']?.id === null), 'user change voided the saved answers at once');
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.ok(!Object.keys(uKept.all).some((k) => k.endsWith('/secret')), 'the earlier student\'s answers are deleted');
+  assert.strictEqual(uKept.all['bsxUser:x.brightspace.com'].id, '99');
+  assert.ok(uKept.answers()['/d2l/api/lp/1.64/users/whoami'].json.includes('NewUser'), 'the new student\'s are kept');
   assert.strictEqual((await uCtx.BSX.client.lp('users/whoami')).Identifier, '99', 'new user cached after forget');
   assert.ok(uRedraws >= 1, 'listeners notified on user change');
 

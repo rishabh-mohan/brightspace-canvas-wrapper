@@ -22,7 +22,8 @@
     leads: v && Array.isArray(v.leads) ? v.leads.filter((n) => LEADS.some(([m]) => m === n)) : [1440, 60],
   });
   let cfg = clean(null);
-  const loaded = Promise.resolve(store.get(KEY)).then((v) => { cfg = clean(v && v[KEY]); }).catch(() => {});
+  const value = BSX.boot?.early?.value || (async (key) => (await store.get(key))?.[key]); // boot.js asked first
+  const loaded = value(KEY).then((v) => { cfg = clean(v); }).catch(() => {});
   const save = () => Promise.resolve(store.set({ [KEY]: { ...cfg, origin: location.origin } })).catch(() => {});
   const ask = (msg) => {
     try {

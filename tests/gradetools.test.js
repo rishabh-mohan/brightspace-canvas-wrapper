@@ -242,4 +242,15 @@ assert.strictEqual(T.defaultGoal(stat.ranges).symbol, 'A');
 assert.strictEqual(T.defaultGoal([{ symbol: 'A+', start: 97 }, { symbol: 'A-', start: 90 }, { symbol: 'B', start: 80 }]).symbol, 'A+', 'no plain A: the highest A');
 assert.strictEqual(T.defaultGoal([{ symbol: 'B', start: 80 }, { symbol: 'C', start: 70 }]).symbol, 'B', 'no A at all: the top cut-off');
 
+// ---- a stored What-If plan ----
+assert.strictEqual(T.cleanPlan(null), null);
+assert.strictEqual(T.cleanPlan({ overrides: {}, counted: {}, weights: {}, groups: [], items: [], weigh: false }), null, 'an empty plan is no plan');
+const plan = JSON.parse(JSON.stringify(T.cleanPlan({ overrides: { 5: { s: 9, was: null }, 6: 'x', 7: { s: -1 } }, counted: { 1: false, 2: 'no' }, weights: { 3: 25, 4: -5, 'item:9': 10 }, weigh: 1, groups: [{ id: 'wi-g-1', name: 'Labs', weight: 10 }, null], items: [{ id: 'wi-i-2', groupId: 'wi-g-1', score: 5, points_possible: 10 }, { id: 'bad' }] })));
+assert.deepStrictEqual(plan, {
+  overrides: { 5: { s: 9, was: null } }, counted: { 1: false }, weights: { 3: 25, 'item:9': 10 }, weigh: false,
+  groups: [{ id: 'wi-g-1', name: 'Labs', weight: 10, drop_lowest: 0, drop_highest: 0, distribution: 1 }],
+  items: [{ id: 'wi-i-2', groupId: 'wi-g-1', name: 'What-If item', score: 5, points_possible: 10, weight: null, bonus: false }],
+});
+assert.deepStrictEqual(JSON.parse(JSON.stringify(T.cleanPlan(plan))), plan, 'cleaning twice changes nothing');
+
 console.log('gradetools tests ok');

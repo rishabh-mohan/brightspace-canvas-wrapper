@@ -60,6 +60,10 @@ If nothing appears in Firefox, open `about:addons`, choose the extension, and un
 - **Grades**:
   - Each item shows its score, a Missing or Late label, and drop rules with the dropped scores struck through.
   - **What-If** scores let you try out grades; locked items say why they can't be changed. As in Canvas, an ungraded item stays out of the total until you type a score into it, so switching What-If on doesn't change the total by itself.
+    - Untick a grade to leave it out, or tick a dropped or "not counted" one to count it.
+    - **+ Add category** and **+ Add item** add your own; change the **weight** of any category. In a course graded by points, **Weight the categories** tries it with percentages. (On wider screens.)
+    - Your changes are kept for each course in this browser until **Clear my changes**. Nothing is sent to Brightspace.
+  - **Final grade released**: a notice at the top of the Dashboard, and in What's New and Alerts, when a course's final grade comes out or changes. It is noticed when you open Brightspace.
   - Options: **Calculate based only on graded assignments** and **Count items marked "not counted"**.
   - **What do I need?** (in the side panel): pick a grade to reach (a letter or a percentage) and what is left (one ungraded item such as the Final Exam, the rest of a group, or everything not yet graded). It works out the score you need, using the same weights, drop rules and options as the total, and your What-If scores when What-If is on. It says when the grade is already guaranteed or can't be reached. Letters follow the course's grade scheme when Brightspace lets students read it, otherwise common cut-offs (A 93, A- 90, …), and it says which.
   - **Last grade posted**: how long ago the newest grade in the course was posted, in red after two weeks.
@@ -148,6 +152,11 @@ node tests/reminders.test.js       # reminder scheduling (background)
 node tests/notices.test.js         # Alerts list and notification mutes
 node tests/discussions.test.js     # unread discussion posts against the fake site
 node tests/whatsnew.test.js        # What's New snapshots and changes
+node tests/warmup.test.js          # preloading: request priority, Refresh, every course saved
+node tools/bench-warmup.js 200 500 0 knee=16   # preload time against the fake site with network delay
+node tools/bench-page.js            # page speed in a real Chromium against the fake site (options at the top of the file)
+node tools/bench-floor.js           # the same pages against an extension that only writes the finished HTML
+node tools/fonts.js                 # after changing fonts/lato-400-normal or 700: rebuild src/fonts.js ("check" compares)
 node tests/zip.test.js             # Download all zip writer (also extracts a sample with PowerShell Expand-Archive when it is there)
 node tests/modules-order.test.js   # the student's own module order
 node tests/edfinity.test.js        # Edfinity reader: page data, course matching, grade states, background reads
@@ -167,6 +176,8 @@ node tools/chrome.js <folder> [--dev] # Chrome build only; --dev also runs it on
 
 | Path | Role |
 | --- | --- |
+| `extension/src/boot.js` | Runs first: which page this is, stops Brightspace's own page underneath, asks for the first page's stored data |
+| `extension/src/fonts.js` | The two main typefaces as a script, made by `tools/fonts.js` |
 | `extension/src/client.js` | Brightspace API: versions, paging, throttling, caching, the saved copy from the last visit, submissions and posts |
 | `extension/src/data.js` | Turns Brightspace answers into Canvas-shaped data: courses, work, grades and estimates, modules, links on course pages |
 | `extension/src/gradescope.js`, `ed.js` | Optional Gradescope and Ed readers |

@@ -15,8 +15,8 @@
   // for a moment must not make the others look new.
   const KIND_PART = { assignment: 'assignments', quiz: 'quizzes', discussion: 'discussions' };
   const LINKED = new Set(['File', 'Link', 'External tool', 'Module overview']); // open in the module viewer
-  const ORDER = { news: 0, grade: 1, due: 2, work: 3, content: 4 };
-  const PARTS = ['assignments', 'quizzes', 'discussions', 'grades', 'news', 'content'];
+  const ORDER = { final: -1, news: 0, grade: 1, due: 2, work: 3, content: 4 };
+  const PARTS = ['assignments', 'quizzes', 'discussions', 'grades', 'final', 'news', 'content'];
   const YEAR = 365 * 864e5; // courses not marked seen for longer are dropped (and seeded again)
   const ms = (iso) => (iso ? Date.parse(iso) : NaN);
   const low = (s) => String(s || '').trim().toLowerCase();
@@ -24,7 +24,7 @@
   // ---- snapshot and diff (pure) ----------------------------------------------
   // `parts` holds a course's current data, each list or null when it could not be read:
   //   work: data.assignments(ou)   grades: data.recentFeedback rows   news: data.announcements(ou)
-  //   modules: data.modules(ou)
+  //   modules: data.modules(ou)   final: data.finalGrade(ou)
   // FNV-1a (32-bit): a comment is kept only as this, enough to notice it changed.
   function fnv(s) {
     let x = 0x811c9dc5;
@@ -47,7 +47,17 @@
 
   const contentItems = (modules) => (modules || []).flatMap((m) => (m.items || []).map((i) => ({ ...i, module: m.name })));
   const workOf = (kind) => (p) => p.work && Object.fromEntries(p.work.filter((a) => a.kind === kind).map((a) => [String(a.id), a.due_at || '']));
+  // The final grade, once it is one. Instructors can release Brightspace's calculated final grade
+  // from the first week, as a running total: while work is still due, that is not news.
+  const finalOf = (p, now = Date.now()) => {
+    if (!p.final) return null;
+    if (!p.final.released) return {};
+    if (p.final.adjusted) return { final: gradeSig(p.final) };
+    if (!p.work) return null;
+    return p.work.some((a) => ms(a.due_at) > now) ? {} : { final: gradeSig(p.final) };
+  };
   const builders = {
+    final: (p) => finalOf(p),
     assignments: workOf('assignment'),
     quizzes: workOf('quiz'),
     discussions: workOf('discussion'),
@@ -92,6 +102,11 @@
     const work = parts.work || [];
     if (now.news && prev.news) {
       for (const n of parts.news) if (!(String(n.id) in prev.news)) add({ type: 'news', ref: n.id, label: 'Announcement', title: n.title, at: n.posted_at || null, section: 'announcements', item: n.id });
+    }
+    if (now.final && prev.final && now.final.final && !(prev.final.final && sameGrade(prev.final.final, now.final.final))) {
+      const f = parts.final;
+      const percent = f.score != null && f.points_possible > 0 ? `${Math.round((f.score / f.points_possible) * 1000) / 10}%` : '';
+      add({ type: 'final', ref: 'final', label: prev.final.final ? 'Final grade changed' : 'Final grade released', title: `Final grade: ${f.displayed || percent || f.score}`, at: null, grade: f.displayed || percent || String(f.score), sig: now.final.final, section: 'grades', item: null });
     }
     if (now.grades && prev.grades) {
       const byGradeItem = new Map(work.filter((a) => a.grade_item_id != null && a.kind !== 'discussion').map((a) => [String(a.grade_item_id), a]));
@@ -233,7 +248,7 @@
     const at = epoch;
     let raw = null;
     try {
-      raw = (await store.get(KEY))?.[KEY];
+      raw = BSX.boot ? await BSX.boot.early.value(KEY) : (await store.get(KEY))?.[KEY];
     } catch {}
     if (at !== epoch) return;
     state = parseState(raw);
@@ -265,8 +280,10 @@
     memo.clear();
   }
 
-  // The first fetches wait until the page is drawn and the browser is idle (once per page).
-  let idle = null;
+  // The first fetches wait until the page is drawn and the browser is idle (once per page). When
+  // the answers came with the page's first read (boot.js) there is nothing to wait for, and the
+  // page is drawn once instead of twice.
+  let idle = BSX.boot?.early?.known ? Promise.resolve() : null;
   const settled = () =>
     idle ||
     (idle = new Promise((resolve) => {
@@ -282,13 +299,14 @@
   if (BSX.client) BSX.client.onChange(() => memo.clear()); // registered before the page's redraw
   const gather = async (c) => {
     const { data } = BSX;
-    const [work, grades, news, modules] = await Promise.all([
+    const [work, grades, news, modules, final] = await Promise.all([
       data.assignments(c.id).catch(() => null),
       data.recentFeedback([c], 3650).catch(() => null),
       data.announcements(c.id).catch(() => null),
       data.modules(c.id).catch(() => null),
+      data.finalGrade(c.id).catch(() => null),
     ]);
-    return { work, grades, news, modules };
+    return { work, grades, news, modules, final };
   };
   function forCourse(c) {
     const hit = memo.get(c.id);
@@ -320,7 +338,7 @@
   }
 
   // ---- rendering --------------------------------------------------------------
-  const ICON = { news: 'announcement', grade: 'check', due: 'clock', work: 'assignment', content: 'module' };
+  const ICON = { final: 'check', news: 'announcement', grade: 'check', due: 'clock', work: 'assignment', content: 'module' };
   const KIND_ICON = { assignment: 'assignment', quiz: 'quiz', discussion: 'discussion' };
   const hrefOf = (it) => it.url || BSX.ui.courseHref(it.course_id, it.section, it.item);
   function detail(it) {

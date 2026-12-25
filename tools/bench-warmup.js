@@ -56,9 +56,11 @@ async function run() {
     location: { origin: 'https://x.brightspace.com', host: 'x.brightspace.com' },
     sessionStorage: { getItem: () => null, setItem() {} },
     navigator: {},
+    // The page came over HTTP/2, as the site's do: the client reads that from its own page load.
+    performance: { getEntriesByType: (k) => (k === 'navigation' ? [{ name: 'https://x.brightspace.com/d2l/home', nextHopProtocol: 'h2' }] : []) },
     fetch: (p) => serve(p),
     chrome: { storage: { local: {
-      get: async (k) => ({ [k]: written[k] }),
+      get: async (k) => Object.fromEntries([].concat(k ?? Object.keys(written)).filter((x) => x in written).map((x) => [x, written[x]])),
       set: async (o) => (written = { ...written, ...o }),
       remove: async () => {},
     } } },

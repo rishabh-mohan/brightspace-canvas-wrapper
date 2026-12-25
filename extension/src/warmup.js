@@ -44,44 +44,58 @@ BSX.warmup = (() => {
 
   // Everything a course's pages ask for. Throws on signed-out or throttled answers.
   async function course(d, ou) {
-    // The lists that lead to more requests come first, then what they lead to (some of it leads
-    // further still: a discussion's posts), then the course's other pages.
-    const work = await d.assignments(ou).catch((e) => {
-      if (fatal(e)) throw e;
-      return [];
-    });
-    // Longest chains first, as the queue is first come, first served: a quiz's attempts can lead
-    // to its summary page (a slow HTML page) where attempts are refused, then discussion
-    // posts, then submissions; then the course's pages, the ones read from HTML first.
-    const of = (kind, ok) => work.filter((a) => a.kind === kind && ok(a));
-    const reads = [
-      ...of('quiz', (a) => !a.grade).map((a) => d.quizAttempts(ou, a.source_id)),
-      ...of('discussion', (a) => a.due_at && !a.grade).map((a) => d.discussion(ou, a.source_id)),
-      ...of('assignment', () => true).map((a) => d.submission(ou, a.source_id)),
-      d.homeLinks(ou), d.grades(ou), d.announcements(ou), d.modules(ou), d.assignmentGroups(ou), d.syllabus(ou), d.syllabusLink(ou), d.notificationsLink(ou), d.courseTools(ou), d.people(ou),
-    ];
-    const out = await Promise.allSettled(reads);
-    const bad = out.find((r) => r.status === 'rejected' && fatal(r.reason));
+    // Read last: topics without a due date (the Discussions page's unread counts) and graded quizzes
+    // (their own page's attempt count).
+    const later = [];
+    const done = await Promise.allSettled([
+      // Each piece of work's own state as soon as the list it is in has arrived.
+      d.eachWork(ou, async (a) => {
+        if (a.kind === 'quiz' && !a.grade) await d.quizAttempts(ou, a.source_id);
+        else if (a.kind === 'quiz') later.push(a);
+        else if (a.kind === 'discussion' && a.due_at) await d.discussion(ou, a.source_id);
+        else if (a.kind === 'discussion') later.push(a);
+        else if (a.kind === 'assignment') await d.submission(ou, a.source_id);
+      }),
+      // The pages read from HTML first: Brightspace takes several times as long over those.
+      d.homeLinks(ou), d.grades(ou).then((g) => d.gradeScheme(ou, g.scheme_id)), d.announcements(ou), d.modules(ou), d.assignmentGroups(ou), d.syllabus(ou), d.syllabusLink(ou), d.notificationsLink(ou), d.courseTools(ou), d.people(ou),
+    ]);
+    done.push(...await Promise.allSettled(later.map((a) => (a.kind === 'quiz' ? d.quizAttempts(ou, a.source_id) : d.discussion(ou, a.source_id)))));
+    const bad = done.find((r) => r.status === 'rejected' && fatal(r.reason));
     if (bad) throw bad.reason;
   }
+  // A month of the calendar, as the Calendar page asks for it.
+  const month = (d, courses, year, m) => {
+    const off = new Set(ui.settings.calHidden || []);
+    const [from, to] = ui.monthGrid(year, m);
+    return d.calendar(ui.shownCourses(courses).filter((c) => !off.has(c.id)).map((c) => c.id), from.getTime(), to.getTime());
+  };
+  const allowed = () => ui.settings.preload !== false && !globalThis.navigator?.connection?.saveData; // saveData: the browser asked for less data
+  const reader = () => (data = data || BSX.makeData(client.background));
 
   async function go(my, force) {
-    if (ui.settings.preload === false) return;
-    if (globalThis.navigator?.connection?.saveData) return; // the browser asked for less data
+    if (!allowed()) return;
     if (!force && Date.now() - (await lastDone()) < AGAIN) return;
     await quiet(my);
     if (my !== run) return;
-    data = data || BSX.makeData(client.background);
+    reader();
+    let all;
     let courses;
     try {
-      courses = ui.focusCourses(await BSX.data.courses());
+      all = await BSX.data.courses();
+      courses = ui.focusCourses(all);
     } catch {
       return;
     }
     // Every course at once: the request queue decides the order, and the page being opened
     // always goes first (client.js), so there is no need to take courses one by one.
     let stopped = false;
-    await Promise.all(courses.map((c) => course(data, c.id).catch((e) => {
+    const now = new Date();
+    const extra = [
+      () => (ui.monthGrid ? month(data, all, now.getFullYear(), now.getMonth()) : null),
+      () => data.groups(all),
+      () => data.overdue(),
+    ];
+    await Promise.all([...courses.map((c) => () => course(data, c.id)), ...extra].map((read) => Promise.resolve().then(read).catch((e) => {
       if (fatal(e)) stopped = true; // signed out or throttled: try again on the next page load
     })));
     if (my === run && !stopped && ui.settings.preload !== false) markDone();
@@ -98,5 +112,14 @@ BSX.warmup = (() => {
   function stop() {
     run++;
   }
-  return { start, stop, KEY };
+  // The months before and after the one on screen.
+  function months(year, m) {
+    if (!allowed()) return;
+    BSX.data.courses()
+      .then((all) => idle().then(() => Promise.all([month(reader(), all, year, m - 1), month(reader(), all, year, m + 1)])))
+      .catch(() => {});
+  }
+  // Housekeeping for the saved answers, once the page has long been drawn (at most once a day).
+  if (client.prune) setTimeout(() => idle().then(client.prune), 20000);
+  return { start, stop, months, KEY };
 })();

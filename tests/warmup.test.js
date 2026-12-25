@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const assert = require('assert');
+const { fakeStorage } = require('./fake-storage');
 const ext = process.argv[2] || path.join(__dirname, '..', 'extension');
 const soon = new Date(Date.now() + 2 * 864e5).toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -36,7 +37,7 @@ function makeContext(routes, { delay = 20, stored = {}, ui = null, clock = { off
       return Date.now() + clock.off;
     }
   }
-  let written = stored;
+  const kept = fakeStorage(stored);
   const ctx = {
     console, URL, URLSearchParams, Date: FakeDate, Math, JSON, Promise, Map, Set, WeakMap, encodeURIComponent, setTimeout, clearTimeout,
     localStorage: { getItem: () => null },
@@ -59,11 +60,7 @@ function makeContext(routes, { delay = 20, stored = {}, ui = null, clock = { off
       if (!(p in routes)) return { ok: false, status: 404, url: p, headers: { get: () => 'application/json' }, json: async () => ({}) };
       return { ok: true, status: 200, url: p, headers: { get: () => 'application/json' }, json: async () => routes[p] };
     },
-    chrome: { storage: { local: {
-      get: async (k) => ({ [k]: written[k] }),
-      set: async (o) => (written = { ...written, ...o }),
-      remove: async () => {},
-    } } },
+    chrome: { storage: { local: kept } },
   };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
@@ -72,7 +69,7 @@ function makeContext(routes, { delay = 20, stored = {}, ui = null, clock = { off
     ctx.BSX.ui = ui(ctx);
     vm.runInContext(fs.readFileSync(path.join(ext, 'src', 'warmup.js'), 'utf8'), ctx, { filename: 'warmup.js' });
   }
-  return { ctx, log, stored: () => written };
+  return { ctx, log, kept, stored: () => kept.all };
 }
 
 (async () => {
@@ -172,7 +169,7 @@ function makeContext(routes, { delay = 20, stored = {}, ui = null, clock = { off
       settings: { preload: true },
       focusCourses: (list) => list,
     });
-    const { ctx, log, stored } = makeContext(routes, { delay: 5, ui });
+    const { ctx, log, kept, stored } = makeContext(routes, { delay: 5, ui });
     const w = ctx.BSX.warmup;
     assert.ok(w, 'warmup built');
     w.start();
@@ -180,7 +177,7 @@ function makeContext(routes, { delay = 20, stored = {}, ui = null, clock = { off
     for (let i = 0; i < 200 && !stored()[w.KEY]; i++) await sleep(25);
     assert.ok(stored()[w.KEY], 'preload finished and was marked done');
     await sleep(1200); // saved answers are written a second after the last change
-    const entries = stored()['bsxCache:x.brightspace.com'].entries;
+    const entries = kept.answers();
     for (const id of courses) {
       assert.ok(entries[`/d2l/api/le/1.100/${id}/dropbox/folders/`], `course ${id}: assignments saved`);
       assert.ok(entries[`/d2l/api/le/1.100/${id}/dropbox/folders/${id * 10}/submissions/mysubmissions/`], `course ${id}: submission state saved`);

@@ -20,6 +20,31 @@ BSX.gradetools = (() => {
     return { days, text, stale: days > STALE_DAYS, title };
   }
 
+  // ---- the student's own plan for a course ------------------------------------
+  // What-If changes, kept per course in the preferences (settings.gradePlans):
+  //   overrides  { item id: { s: typed score, was: the real score then, or null } }
+  //   counted    { item id: true | false }   weights { category id or 'item:<id>': percent }
+  //   weigh      a points gradebook with weights   groups, items: added categories and grades
+  // cleanPlan() takes whatever is stored and returns a usable plan, or null when there is nothing in it.
+  const isMap = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+  const positive = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  function cleanPlan(raw) {
+    if (!isMap(raw)) return null;
+    const pick = (map, ok) => Object.fromEntries(Object.entries(isMap(map) ? map : {}).filter(([, v]) => ok(v)));
+    const text = (v, d) => (typeof v === 'string' ? v.slice(0, 200) : d);
+    const plan = {
+      overrides: pick(raw.overrides, (v) => isMap(v) && positive(v.s)),
+      counted: pick(raw.counted, (v) => typeof v === 'boolean'),
+      weights: pick(raw.weights, positive),
+      weigh: raw.weigh === true,
+      groups: (Array.isArray(raw.groups) ? raw.groups : []).filter((g) => isMap(g) && typeof g.id === 'string').map((g) => ({ id: g.id, name: text(g.name, 'New category'), weight: positive(g.weight) ? g.weight : null, drop_lowest: positive(g.drop_lowest) ? Math.floor(g.drop_lowest) : 0, drop_highest: 0, distribution: 1 })),
+      items: [],
+    };
+    plan.items = (Array.isArray(raw.items) ? raw.items : []).filter((i) => isMap(i) && typeof i.id === 'string' && positive(i.points_possible)).map((i) => ({ id: i.id, groupId: i.groupId ?? 0, name: text(i.name, 'What-If item'), score: positive(i.score) ? i.score : null, points_possible: i.points_possible, weight: positive(i.weight) ? i.weight : null, bonus: i.bonus === true }));
+    const empty = !plan.weigh && !plan.groups.length && !plan.items.length && ![plan.overrides, plan.counted, plan.weights].some((m) => Object.keys(m).length);
+    return empty ? null : plan;
+  }
+
   // ---- "What do I need?" solver ----------------------------------------------
   // The score needed on remaining work for a target grade. It is solved numerically over the
   // same estimate the What-If total uses (data.estimate / data.results), so the two always agree.
@@ -174,5 +199,5 @@ BSX.gradetools = (() => {
     return { tone: 'no', head: 'Can’t work this out', lines: ['There is nothing counted toward a total yet.'] };
   }
 
-  return { STALE_DAYS, postedAgo, countsBlanks, COMMON_SCALE, gradeScale, letterFor, defaultGoal, solverTargets, defaultChoice, solve, describeSolve, up1, down1 };
+  return { STALE_DAYS, postedAgo, cleanPlan, countsBlanks, COMMON_SCALE, gradeScale, letterFor, defaultGoal, solverTargets, defaultChoice, solve, describeSolve, up1, down1 };
 })();

@@ -167,7 +167,7 @@ assert.deepStrictEqual(W.parseState(null), { courses: {} });
 assert.deepStrictEqual(W.parseState({ courses: [] }), { courses: {} });
 assert.deepStrictEqual(
   W.parseState({ courses: { 1: { at: 'x' }, 2: 5, 3: { at: 7, quizzes: [1], news: { 4: 1 } } }, enabled: true }, 10),
-  { courses: { 3: { at: 7, assignments: null, quizzes: null, discussions: null, grades: null, news: { 4: 1 }, content: null } } }
+  { courses: { 3: { at: 7, assignments: null, quizzes: null, discussions: null, grades: null, final: null, news: { 4: 1 }, content: null } } }
 );
 
 // ---- Recent Activity skips announcements and grades already listed above it ----
@@ -297,6 +297,34 @@ assert.deepStrictEqual([...W.listed(items)].sort(), ['grade:101:501', 'grade:101
   const updated = course();
   updated.modules[0].items[0].updated_at = iso(10);
   assert.deepStrictEqual(W.diff('101', s.courses['101'], updated).map((i) => [i.key, i.label]), [['content:101:1001', 'Updated in Modules']]);
+}
+
+// ---- the final grade ----
+{
+  const D = 864e5;
+  const now = Date.now();
+  const done = [{ id: 'assignment-1', source_id: 1, kind: 'assignment', name: 'HW', due_at: new Date(now - D).toISOString() }];
+  const open = [{ ...done[0], due_at: new Date(now + D).toISOString() }];
+  const none = { released: false };
+  const calc = (score, displayed = '') => ({ released: true, adjusted: false, score, points_possible: 100, displayed });
+  const visit = (st, parts) => W.step(st, '7', { work: done, grades: null, news: null, modules: null, ...parts }).items.filter((i) => i.type === 'final');
+  const st = W.parseState(undefined);
+  visit(st, { final: calc(90), work: open });
+  assert.deepStrictEqual(visit(st, { final: calc(91), work: open }), [], 'a running total is not a final grade');
+  assert.deepStrictEqual(visit(st, { final: null }), [], 'unreadable: nothing');
+  assert.deepStrictEqual(visit(st, { final: calc(91), work: null }), [], 'work unreadable: cannot tell');
+  const [f] = visit(st, { final: calc(91.234, 'A-') });
+  assert.strictEqual(f.label, 'Final grade released');
+  assert.strictEqual(f.grade, 'A-');
+  assert.strictEqual(visit(st, { final: calc(91.234) })[0].grade, '91.2%');
+  assert.strictEqual(visit(st, { final: { ...calc(88), adjusted: true }, work: open }).length, 1, 'an adjusted grade is final whatever is due');
+  W.markSeen(st, new Map([['7', { work: done, final: calc(91, 'A-') }]]));
+  assert.deepStrictEqual(visit(st, { final: calc(91, 'A-') }), [], 'seen');
+  assert.strictEqual(visit(st, { final: calc(93, 'A') })[0].label, 'Final grade changed');
+  assert.deepStrictEqual(visit(st, { final: none }), [], 'withdrawn: nothing');
+  assert.deepStrictEqual(visit(st, { final: calc(91, 'A-') }), [], 'and back: nothing');
+  const older = W.parseState({ courses: { 7: { at: now, grades: {} } } });
+  assert.deepStrictEqual(visit(older, { final: calc(91, 'A-') }), [], 'a snapshot from before this existed records it silently');
 }
 
 console.log('whatsnew tests ok');

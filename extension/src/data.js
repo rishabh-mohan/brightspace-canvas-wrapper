@@ -244,17 +244,25 @@ BSX.makeData = (client) => {
   // Every discussion topic in the course, flattened out of its forums.
   const discussions = async (ou) => (await topicList(ou)).map((t) => mapTopic(t, ou));
 
-  // Assignments, quizzes and discussion topics merged into one Canvas-style list.
-  async function assignments(ou) {
-    const [fs, qs, values, topics] = await Promise.all([folders(ou), quizList(ou), gradeValues(ou), quiet(discussions(ou), [])]);
-    const byItem = new Map(values.map((v) => [String(v.GradeObjectIdentifier), v]));
-    const grade = (id) => (id == null ? null : toGrade(byItem.get(String(id))));
+  // Assignments, quizzes and discussion topics, each as its own promise: what one of them leads to
+  // (a submission, an attempt count) need not wait for the others.
+  function workParts(ou) {
+    const graded = gradeValues(ou).then((values) => {
+      const byItem = new Map(values.map((v) => [String(v.GradeObjectIdentifier), v]));
+      return (id) => (id == null ? null : toGrade(byItem.get(String(id))));
+    });
     return [
-      ...fs.filter((f) => !f.IsHidden).map((f) => mapFolder(f, ou, grade(f.GradeItemId))),
-      ...qs.filter((q) => q.IsActive !== false).map((q) => mapQuiz(q, ou, grade(q.GradeItemId))),
-      ...topics,
+      Promise.all([folders(ou), graded]).then(([fs, grade]) => fs.filter((f) => !f.IsHidden).map((f) => mapFolder(f, ou, grade(f.GradeItemId)))),
+      Promise.all([quizList(ou), graded]).then(([qs, grade]) => qs.filter((q) => q.IsActive !== false).map((q) => mapQuiz(q, ou, grade(q.GradeItemId)))),
+      quiet(discussions(ou), []),
     ];
   }
+  // The three merged into one Canvas-style list.
+  const assignments = async (ou) => (await Promise.all(workParts(ou))).flat();
+  // The same list with each item passed through `fn` (async; null leaves the item out) as soon as
+  // its own part has arrived.
+  const eachWork = async (ou, fn) =>
+    (await Promise.all(workParts(ou).map(async (part) => Promise.all((await part).map(fn))))).flat().filter(Boolean);
 
   // Grade item id -> grade category name, for "show by type" on the assignment list.
   async function assignmentGroups(ou) {
@@ -364,9 +372,29 @@ BSX.makeData = (client) => {
 
   // How many attempts the student has made on a quiz. `known` is false when Brightspace
   // will not say (the endpoint is refused for some roles), so callers must not guess.
+  // Some schools refuse students the attempts list in every course. Once one has refused and none
+  // has answered (site fact `attempts`: { no: the date }), the summary page is read straight away;
+  // `{ yes: 1 }`, once any course answers, ends that for good. Asked again after a month, and
+  // whenever the summary page does not say.
+  const REFUSED_FOR = 30 * DAY;
   async function quizAttempts(ou, quizId) {
+    const fact = (client.siteFact && (await client.siteFact('attempts'))) || {};
+    if (!fact.yes && fact.no && Date.now() - fact.no < REFUSED_FOR) {
+      const s = await quizSummary(ou, quizId);
+      if (s.known) return s;
+    }
     const [attempts, who] = await Promise.all([
-      soft(client.leObjects(`${ou}/quizzes/${quizId}/attempts/`), null),
+      client.leObjects(`${ou}/quizzes/${quizId}/attempts/`).then(
+        (got) => {
+          if (!fact.yes) client.setSiteFact?.('attempts', { yes: 1 });
+          return got;
+        },
+        async (e) => {
+          if (!(e instanceof client.ApiError) || e.status === 401 || e.status === 429) throw e;
+          if (e.status === 403 && client.siteFact && !(await client.siteFact('attempts'))?.yes) client.setSiteFact('attempts', { no: Date.now() });
+          return null;
+        }
+      ),
       client.lp('users/whoami').catch(() => null),
     ]);
     if (!attempts) return quizSummary(ou, quizId);
@@ -511,22 +539,21 @@ BSX.makeData = (client) => {
   // Work due soon that is neither graded nor turned in, across the given courses.
   async function todo(courseList, days = 14) {
     const now = Date.now();
-    const due = (await perCourse(courseList, (c) => assignments(c.id))).filter((a) => {
+    const isDue = (a) => {
       const t = a.due_at ? Date.parse(a.due_at) : NaN;
       return !a.grade && t >= now && t <= now + days * DAY;
-    });
-    const open = await Promise.all(
-      due.map(async (a) => {
-        if (a.kind === 'quiz') {
-          const q = await quizAttempts(a.course_id, a.source_id).catch(() => ({ known: false }));
-          return q.known && q.attempts_used > 0 ? null : a;
-        }
-        if (a.kind === 'discussion') return (await posted(a.course_id, a.forum_id, a.source_id).catch(() => false)) ? null : a;
-        const s = await submission(a.course_id, a.source_id).catch(() => ({ submitted: false }));
-        return s.submitted ? null : a;
-      })
-    );
-    return open.filter(Boolean).sort((a, b) => Date.parse(a.due_at) - Date.parse(b.due_at));
+    };
+    const open = await perCourse(courseList, (c) => eachWork(c.id, async (a) => {
+      if (!isDue(a)) return null;
+      if (a.kind === 'quiz') {
+        const q = await quizAttempts(c.id, a.source_id).catch(() => ({ known: false }));
+        return q.known && q.attempts_used > 0 ? null : a;
+      }
+      if (a.kind === 'discussion') return (await posted(c.id, a.forum_id, a.source_id).catch(() => false)) ? null : a;
+      const s = await submission(c.id, a.source_id).catch(() => ({ submitted: false }));
+      return s.submitted ? null : a;
+    }));
+    return open.sort((a, b) => Date.parse(a.due_at) - Date.parse(b.due_at));
   }
 
   // Every dated item between two instants, for the dashboard list view.
@@ -539,16 +566,16 @@ BSX.makeData = (client) => {
   // Work due between two instants, each marked done or not: graded, handed in, attempted
   // (quizzes) or posted in (discussions). For the Tasks panel's progress and lists.
   async function tasks(courseList, from, to) {
-    const due = await planner(courseList, from, to);
-    return Promise.all(
-      due.map(async (a) => {
-        let done = Boolean(a.grade && a.grade.score > 0);
-        if (!done && a.kind === 'assignment') done = (await submission(a.course_id, a.source_id).catch(() => ({ submitted: false }))).submitted;
-        if (!done && a.kind === 'quiz') done = ((await quizAttempts(a.course_id, a.source_id).catch(() => ({ attempts_used: 0 }))).attempts_used || 0) > 0;
-        if (!done && a.kind === 'discussion') done = await posted(a.course_id, a.forum_id, a.source_id).catch(() => false);
-        return { ...a, done };
-      })
-    );
+    const due = await perCourse(courseList, (c) => eachWork(c.id, async (a) => {
+      const t = a.due_at ? Date.parse(a.due_at) : NaN;
+      if (!(t >= from && t <= to)) return null;
+      let done = Boolean(a.grade && a.grade.score > 0);
+      if (!done && a.kind === 'assignment') done = (await submission(c.id, a.source_id).catch(() => ({ submitted: false }))).submitted;
+      if (!done && a.kind === 'quiz') done = ((await quizAttempts(c.id, a.source_id).catch(() => ({ attempts_used: 0 }))).attempts_used || 0) > 0;
+      if (!done && a.kind === 'discussion') done = await posted(c.id, a.forum_id, a.source_id).catch(() => false);
+      return { ...a, done };
+    }));
+    return due.sort((a, b) => Date.parse(a.due_at) - Date.parse(b.due_at));
   }
 
   async function overdue() {
@@ -754,11 +781,63 @@ BSX.makeData = (client) => {
     return result;
   }
 
+  // The course's final grade as the instructor released it: { released, adjusted, score,
+  // points_possible, displayed }. `adjusted`: set by hand at the end (Brightspace's "final adjusted
+  // grade"); the other kind, the calculated one, can also be a running total shown all term.
+  // Any failure other than "not for you" (403, 404) is passed on: not known is not "not released".
+  async function finalGrade(ou) {
+    let raw = null;
+    try {
+      raw = await client.le(`${ou}/grades/final/values/myGradeValue`);
+    } catch (e) {
+      if (!(e instanceof client.ApiError && (e.status === 403 || e.status === 404))) throw e;
+    }
+    const v = toValue(raw);
+    const released = Boolean(v && (v.score != null || v.displayed));
+    return { released, adjusted: released && raw.GradeObjectType === 8, score: released ? v.score ?? null : null, points_possible: released ? v.points_possible ?? null : null, displayed: released ? v.displayed : '' };
+  }
+
+  // Each category's share of all the points, in percent (one decimal), by category id: where the
+  // weights start when a points gradebook is tried with weights.
+  function pointShares(g) {
+    const pts = (g.groups || []).map((grp) => [String(grp.id), grp.items.reduce((s, i) => {
+      const pp = i.value?.points_possible ?? i.points_possible;
+      return s + (!i.bonus && !i.excluded && pp > 0 && (!i.type || POINTS_TYPES.has(i.type)) ? pp : 0);
+    }, 0)]);
+    const all = pts.reduce((s, [, p]) => s + p, 0);
+    return Object.fromEntries(pts.map(([id, p]) => [id, all > 0 ? Math.round((p / all) * 1000) / 10 : 0]));
+  }
+
+  // Give a (cloned) category another weight. Brightspace's own weighted figures are scaled with it,
+  // so what it worked out for each item still holds within the category.
+  function reweigh(group, w) {
+    const was = group.weight;
+    const k = was > 0 ? w / was : null;
+    const scaled = (v) => v && { ...v, weighted_score: k != null && v.weighted_score != null ? v.weighted_score * k : null, weighted_possible: k != null && v.weighted_possible != null ? v.weighted_possible * k : null };
+    group.weight = w;
+    group.value = scaled(group.value);
+    for (const i of group.items) {
+      i.group_weight = w;
+      i.value = scaled(i.value);
+      if (i.peer_wp != null) i.peer_wp = k != null ? i.peer_wp * k : null;
+      if (i.peer_wp_per_pt != null) i.peer_wp_per_pt = k != null ? i.peer_wp_per_pt * k : null;
+    }
+  }
+
   // Pure helper that merges hypothetical What-If categories and items into a shallow-cloned
   // gradebook so estimate(), dropInfo(), dropped(), groupResults(), estimable() and whyNot()
-  // work seamlessly on them without mutating the original gradebook.
-  function withWhatIf(g, { groups: customGroups = [], items: customItems = [] } = {}) {
+  // work seamlessly on them without mutating the original gradebook. Also the student's own rules:
+  //   counted  { item id: false } leaves a grade out as if it were not in the gradebook (so a drop
+  //            rule picks another); { item id: true } counts one that is dropped or "not counted",
+  //            and nothing is dropped in its place
+  //   weights  { category id: percent }, and { 'item:<id>': percent } for items outside categories
+  //   weigh    treat a points gradebook as a weighted one (starting from each category's points)
+  function withWhatIf(g, { groups: customGroups = [], items: customItems = [], counted = {}, weights = {}, weigh = false } = {}) {
     if (!g) return g;
+    const convert = weigh && g.system === 'Points';
+    const shares = convert ? pointShares(g) : null;
+    const system = convert ? 'Weighted' : g.system;
+    const weightOf = (key) => (system === 'Weighted' && weights[key] != null && Number.isFinite(Number(weights[key])) && Number(weights[key]) >= 0 ? Number(weights[key]) : null);
     const isUncat = (gid) => gid == null || gid === '' || gid === 0 || gid === '0';
     const numOrNull = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
     const makeItem = (it, group, existingDist) => ({
@@ -779,6 +858,45 @@ BSX.makeData = (client) => {
     const used = new Set();
     const outGroups = (g.groups || []).map((grp) => {
       const cloned = { ...grp, items: grp.items.map((i) => ({ ...i })) };
+      if (convert) {
+        cloned.name = cloned.name || 'Other grades';
+        cloned.weight = null; // so reweigh() drops figures that were not weights
+        cloned.distribution = 1;
+        for (const i of cloned.items) Object.assign(i, { weight: null, distribution: 1 });
+        reweigh(cloned, weightOf(String(grp.id)) ?? shares[String(grp.id)] ?? 0);
+      } else if (cloned.name) {
+        const w = weightOf(String(grp.id));
+        if (w != null && w !== cloned.weight) reweigh(cloned, w);
+      } else {
+        for (const i of cloned.items) {
+          const w = weightOf(`item:${i.id}`);
+          if (w == null || w === i.weight) continue;
+          i.weight = w;
+          // A weight of 0 leaves the item out; otherwise its share is the weight itself.
+          if (i.value) i.value = { ...i.value, weighted_score: null, weighted_possible: null };
+          if (w === 0) i.excluded = i.ignored = true;
+        }
+      }
+      let ruled = false;
+      for (const i of cloned.items) {
+        const c = counted[i.id];
+        if (c === false) Object.assign(i, { excluded: true, ignored: true, marked_dropped: false });
+        else if (c === true) {
+          i.excluded = false;
+          i.forced = true;
+          // A dropped item comes with no share of its own: the one its neighbours have.
+          if (i.value && !(i.value.weighted_possible > 0)) {
+            const pp = i.value.points_possible ?? i.points_possible;
+            const wp = i.distribution === 1 ? pp * i.peer_wp_per_pt : i.distribution === 0 ? null : i.peer_wp;
+            if (wp > 0) i.value = { ...i.value, weighted_score: null, weighted_possible: wp };
+          }
+        } else continue;
+        ruled = true;
+      }
+      if (ruled) {
+        cloned.has_custom = true; // Brightspace's own category figure no longer applies
+        syncGroupMetrics(cloned);
+      }
       const existingDist = cloned.distribution ?? cloned.items.find((i) => i.distribution != null)?.distribution ?? null;
       const matches = [];
       customItems.forEach((it, idx) => {
@@ -830,13 +948,14 @@ BSX.makeData = (client) => {
       }
     });
     if (orphans.length) {
-      const uncat = { id: 0, name: null, weight: null, drop_lowest: 0, drop_highest: 0, value: null, has_custom: true, items: [] };
+      const uncat = { id: 0, name: convert ? 'Other grades' : null, weight: convert ? weightOf('0') ?? 10 : null, drop_lowest: 0, drop_highest: 0, value: null, has_custom: true, items: [] };
+      if (convert) uncat.distribution = 1;
       for (const it of orphans) uncat.items.push(makeItem(it, uncat, null));
       syncGroupMetrics(uncat);
       outGroups.push(uncat);
     }
 
-    return { ...g, groups: outGroups };
+    return { ...g, system, groups: outGroups };
   }
 
   // An item's points and its share of the final grade, or null when it cannot count.
@@ -846,6 +965,7 @@ BSX.makeData = (client) => {
   // Why an item cannot take part in an estimate or a What-If score, or null when it can.
   // g.count_excluded: the student chose to count items Brightspace marks "not counted".
   function whyNot(g, i) {
+    if (i.ignored) return 'You left this out. Tick its box to count it.';
     if (i.excluded && !g.count_excluded) return 'Brightspace marks this “not counted”. Tick “Count items marked not counted” to include it.';
     if (i.type && !POINTS_TYPES.has(i.type)) return i.type === 'PassFail' ? 'Pass/fail item' : i.type === 'Text' ? 'Comment-only item' : `${i.type} item (worked out by Brightspace)`;
     const pp = i.value?.points_possible ?? i.points_possible;
@@ -856,7 +976,7 @@ BSX.makeData = (client) => {
   }
 
   function share(g, i) {
-    if ((i.excluded && !g.count_excluded) || (i.type && !POINTS_TYPES.has(i.type))) return null;
+    if (i.ignored || (i.excluded && !g.count_excluded) || (i.type && !POINTS_TYPES.has(i.type))) return null;
     const pp = i.value?.points_possible ?? i.points_possible;
     if (!(pp > 0)) return null;
     if (g.system === 'Points') return { pp, wp: pp };
@@ -952,6 +1072,8 @@ BSX.makeData = (client) => {
       const empties = drops > 0
         ? group.items.filter((i) => !i.bonus && !i.total && !counted.some((c) => c.id === i.id) && !overrides.has(i.id) && (!i.value || i.value.score == null) && share(g, i)).map((i) => ({ id: i.id, s: 0, pp: 1, empty: true }))
         : [];
+      // Items the student counts whatever the drop rule says.
+      const forced = new Set(group.items.filter((i) => i.forced).map((i) => i.id));
       const noScale = new Set(empties.map((e) => e.id)); // drops that move no weight to the rest
       // Brightspace's own marks win while the category's scores are the real ones; once a
       // What-If score (or counting ungraded work as 0) changes them, the rule is worked out here.
@@ -960,14 +1082,14 @@ BSX.makeData = (client) => {
         // Brightspace's own drops stand (it may drop for reasons beyond a lowest-N rule), except
         // items the student changed in What-If. Each of those comes back into play, and the
         // lowest/highest score still in play is dropped in its place so the count stays the same.
-        const keep = brightspaceSays.filter((id) => !overrides.has(id));
+        const keep = brightspaceSays.filter((id) => !overrides.has(id) && !forced.has(id));
         for (const id of keep) {
           out.add(id);
           marked.add(id);
         }
         const targetLow = group.drop_lowest || 0;
         const targetHigh = group.drop_highest || 0;
-        const need = Math.max(brightspaceSays.length, targetLow + targetHigh) - keep.length;
+        const need = Math.max(brightspaceSays.length, targetLow + targetHigh) - keep.length - brightspaceSays.filter((id) => forced.has(id)).length;
         if (need > 0) {
           let highUsed = 0;
           if (targetHigh > 0) {
@@ -985,7 +1107,7 @@ BSX.makeData = (client) => {
           const needLow = need - needHigh;
           if (needLow > 0) {
             // Lowest first, empty items before any score; at least one real score stays in.
-            const inPlay = [...empties, ...regular].filter((c) => !out.has(c.id));
+            const inPlay = [...empties, ...regular].filter((c) => !out.has(c.id) && !forced.has(c.id));
             const room = Math.max(0, inPlay.length - (regular.some((c) => !out.has(c.id)) ? 1 : 0));
             for (const c of inPlay.slice(0, Math.min(needLow, room))) {
               out.add(c.id);
@@ -993,7 +1115,7 @@ BSX.makeData = (client) => {
             }
           }
           if (needHigh > 0) {
-            const regInPlay = regular.filter((c) => !out.has(c.id));
+            const regInPlay = regular.filter((c) => !out.has(c.id) && !forced.has(c.id));
             const room = Math.max(0, regInPlay.length - 1);
             const dropCount = Math.min(needHigh, room);
             for (const c of regInPlay.slice(regInPlay.length - dropCount)) {
@@ -1004,7 +1126,8 @@ BSX.makeData = (client) => {
         }
         counted = counted.filter((c) => !out.has(c.id));
       } else if (drops > 0 && regular.length > drops) {
-        const kept = regular.slice(group.drop_lowest || 0, regular.length - (group.drop_highest || 0));
+        const ruled = regular.slice(group.drop_lowest || 0, regular.length - (group.drop_highest || 0));
+        const kept = regular.filter((c) => ruled.includes(c) || forced.has(c.id));
         for (const c of regular) if (!kept.includes(c)) out.add(c.id);
         counted = [...kept, ...counted.filter((c) => c.bonus)];
       }
@@ -1377,9 +1500,9 @@ BSX.makeData = (client) => {
 
   return {
     courses, pickCourses, orgId, me, updates,
-    assignments, assignmentGroups, assignment, submission, canSubmit, submit, quiz, quizAttempts, parseQuizSummary, discussions, discussion, unreadPosts, post,
+    assignments, eachWork, assignmentGroups, assignment, submission, canSubmit, submit, quiz, quizAttempts, parseQuizSummary, discussions, discussion, unreadPosts, post,
     todo, planner, tasks, overdue, recentFeedback, undated, undatedFrom,
-    grades, withWhatIf, estimate, dropped, dropInfo, groupResults, results, dropRule, estimable, whyNot, courseTotals, gradeScheme, knownScheme, lastGraded, newestGraded,
+    grades, finalGrade, withWhatIf, pointShares, estimate, dropped, dropInfo, groupResults, results, dropRule, estimable, whyNot, courseTotals, gradeScheme, knownScheme, lastGraded, newestGraded,
     announcements, recentAnnouncements,
     modules, externalTools, files, syllabus, syllabusLink, notificationsLink, homeLinks, courseTools, people, groups,
     calendar,

@@ -31,7 +31,7 @@
   const typeOfWork = (i) => WORK[i && i.kind] || 'other';
   // A What's New item (src/whatsnew.js): announcements, grades and module content by type, new
   // work and changed due dates by the kind of work.
-  const typeOfNew = (it) => (['news', 'grade', 'content'].includes(it.type) ? it.type : WORK[it.kind] || 'assignment');
+  const typeOfNew = (it) => (it.type === 'final' ? 'grade' : ['news', 'grade', 'content'].includes(it.type) ? it.type : WORK[it.kind] || 'assignment');
   const isMuted = (mute, courseId, type) => mute.types.includes(type) || (courseId != null && mute.courses.includes(String(courseId)));
 
   // ---- the list (pure) ------------------------------------------------------------
@@ -45,6 +45,7 @@
   // Entries for work due within `window` of `now` (`todo`, as To Do lists it) and What's New
   // items (`fresh`). A key changes when the due date or the change does, so a moved due date or
   // a second grade change is unread again.
+  const newKey = (it) => `new:${it.key}|${it.label}|${it.new_due || it.at || it.sig || ''}`;
   function entries({ todo = [], fresh = [], now = Date.now(), window = DAY, keyOf }) {
     const out = [];
     const seen = new Set();
@@ -55,7 +56,7 @@
       add({ key: `remind:${keyOf(i)}|${i.due_at}`, group: 'due', type: typeOfWork(i), course_id: i.course_id ?? null, title: String(i.name || i.title || 'Untitled'), label: dueIn(due - now), at: due, item: i });
     }
     for (const it of fresh) {
-      add({ key: `new:${it.key}|${it.label}|${it.new_due || it.at || ''}`, group: 'new', type: typeOfNew(it), course_id: it.course_id ?? null, title: String(it.title || '(untitled)'), label: it.label, at: Date.parse(it.at) || null, item: it });
+      add({ key: newKey(it), group: 'new', type: typeOfNew(it), course_id: it.course_id ?? null, title: String(it.title || '(untitled)'), label: it.label, at: Date.parse(it.at) || null, item: it });
     }
     return out;
   }
@@ -97,9 +98,10 @@
   const EVERY = 5 * 60e3; // the list is gathered again at most this often, or when the tray opens
   let mute = cleanMute(null);
   let read = {};
+  const value = BSX.boot?.early?.value || (async (key) => (await store.get(key))?.[key]); // boot.js asked first
   const ready = Promise.all([
-    Promise.resolve(store.get(MUTE)).then((v) => { mute = cleanMute(v && v[MUTE]); }),
-    Promise.resolve(store.get(READ)).then((v) => { read = parseRead(v && v[READ]); }),
+    value(MUTE).then((v) => { mute = cleanMute(v); }),
+    value(READ).then((v) => { read = parseRead(v); }),
   ]).catch(() => {});
   const hidden = (id) => Boolean(ui.isHiddenCourse && ui.isHiddenCourse(id));
   // For src/reminders.js: work that must not be handed to the background.
@@ -151,6 +153,32 @@
     btn.setAttribute('aria-label', btn.title);
   }
   const refresh = (force) => collect(force).then((r) => paintBadge(current(r).unread)).catch(() => {});
+
+  // ---- a released final grade, at the top of the Dashboard ---------------------------
+  // Shown until dismissed or opened here or in Alerts, unless grades or the course are muted.
+  // Drawn from What's New's items, so nothing more is read for it.
+  function finals(courses) {
+    const box = h('div', { role: 'status' });
+    const paint = async () => {
+      const [{ items }] = await Promise.all([BSX.whatsnew.load(courses), ready]);
+      const show = items.filter((it) => it.type === 'final' && !read[newKey(it)] && !isMuted(mute, it.course_id, 'grade'));
+      box.replaceChildren(...show.map((it) => {
+        const c = courses.find((x) => x.id === it.course_id);
+        const done = () => {
+          read = markRead(read, [newKey(it)]);
+          saveRead();
+          note.remove();
+          refresh(false);
+        };
+        const note = h('div', { class: 'banner finalnote', style: `border-left-color:${ui.colorOf(it.course_id)}` },
+          h('div', null, h('strong', null, it.label), h('div', null, `${c ? ui.nameOf(c) : ''}: `, h('strong', null, it.grade))),
+          h('div', { class: 'row' }, h('a', { class: 'btn small', href: ui.courseHref(it.course_id, 'grades'), onclick: done }, 'View grades'), h('button', { class: 'btn small', type: 'button', onclick: done }, 'Dismiss')));
+        return note;
+      }));
+    };
+    paint().catch(() => {});
+    return box;
+  }
 
   // ---- the tray --------------------------------------------------------------------
   const ICON = { assignment: 'assignment', quiz: 'quiz', discussion: 'discussion', news: 'announcement', grade: 'check', content: 'module', other: 'note' };
@@ -243,5 +271,5 @@
   });
   if (BSX.client) BSX.client.onChange(() => (last = null));
 
-  BSX.notices = { ...pure, ready, mutedWork, refresh, forget: () => { read = {}; last = null; paintBadge(0); } }; // forget: signed out (src/client.js)
+  BSX.notices = { ...pure, ready, mutedWork, refresh, finals, forget: () => { read = {}; last = null; paintBadge(0); } }; // forget: signed out (src/client.js)
 })(typeof globalThis !== 'undefined' ? globalThis : this);

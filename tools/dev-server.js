@@ -21,7 +21,7 @@ const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 't
 // the page then leaves the scripts to the extension.
 function page(real) {
   const manifest = JSON.parse(fs.readFileSync(path.join(ext, 'manifest.json'), 'utf8'));
-  const scripts = real ? '' : manifest.content_scripts[0].js.map((f) => `<script src="/ext/${f}"></script>`).join('\n');
+  const scripts = real ? '' : [...manifest.content_scripts[0].js, 'vendor/confetti.browser.js'].map((f) => `<script src="/ext/${f}"></script>`).join('\n');
   return `<!doctype html><html><head><meta charset="utf-8"><title>Fake Brightspace</title>
 <style>body{margin:0;font:16px sans-serif;background:#eee}.banner{position:fixed;top:0;left:20%;right:20%;z-index:1000;background:#444;color:#fff;padding:24px;font-size:28px}</style>
 </head><body><div class="banner">Original Brightspace page</div>
@@ -30,6 +30,7 @@ function page(real) {
 // Stand-in for extension storage, backed by localStorage.
 (() => {
   const q = new URLSearchParams(location.search);
+  if (!q.get('bsxreal')) window.BSX_DEV_PAGE = true; // boot.js: do not stop this page, it loads the scripts
   if (q.get('bsxframe')) window.BSX_DEV_FRAME = true; // phone-width preview, see /__phone
   localStorage.setItem('XSRF.Token', 'dev-xsrf'); // Brightspace keeps its anti-forgery token here
   const preset = { theme: q.get('bsxtheme'), dash: q.get('bsxdash'), gradescope: q.get('bsxgs') ? true : null, wideCards: q.get('bsxwide') ? true : null, tasks: q.get('bsxtasks') ? true : null, ed: q.get('bsxed') ? { on: true, token: 'dev-token', region: 'us', map: {} } : null, edfinity: q.get('bsxedf') ? { on: true, map: {} } : null };

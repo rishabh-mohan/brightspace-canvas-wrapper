@@ -395,11 +395,17 @@
   // Confetti for a finished week, drawn by canvas-confetti (vendor/, ISC licence by Kiril
   // Vatev) on a canvas inside the wrapper: a cannon on each side firing a couple of pieces
   // every frame for 5 seconds, in the given (course) colours. No worker (the page's policy
-  // may refuse one), and nothing at all when reduced motion is asked for.
-  function confetti(colors = COLORS.slice(0, 4)) {
+  // may refuse one), and nothing at all when reduced motion is asked for. The library is put into
+  // the page by the background script the first time it is needed, not on every page load.
+  async function confetti(colors = COLORS.slice(0, 4)) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (typeof globalThis.confetti?.create !== 'function') {
+      try {
+        await (globalThis.browser || globalThis.chrome).runtime.sendMessage({ type: 'bsx-confetti' });
+      } catch {}
+    }
     const app = ui.appEl();
     if (!app || typeof globalThis.confetti?.create !== 'function') return;
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const canvas = h('canvas', { class: 'confetti', 'aria-hidden': 'true' });
     app.append(canvas);
     const fire = globalThis.confetti.create(canvas, { resize: true, useWorker: false });
@@ -580,7 +586,8 @@
     const side = mode === 'list' ? null
       : settings.tasks ? [tasksPanel(visible), fresh, ...ui.todoSide(visible, { withTodo: false })]
       : (() => { const [todo, ...rest] = ui.todoSide(visible); return [todo, fresh, ...rest]; })();
-    return { title: 'Dashboard', actions, body: [body, toggle, hiddenList], side };
+    const finals = BSX.whatsnew && BSX.notices ? BSX.notices.finals(visible) : null;
+    return { title: 'Dashboard', actions, body: [finals, body, toggle, hiddenList], side };
   };
 
   ui.views.courses = async () => {

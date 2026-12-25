@@ -399,7 +399,7 @@ table.grid { border-collapse: collapse; width: 100%; }
 .tlabel { font-weight: 700; font-size: 15px; }
 .tnote { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line2); font-size: 12.5px; }
 .totalbox.top { display: none; margin-bottom: 16px; }
-input.wi { width: 84px; padding: 3px 6px; font: inherit; text-align: right; border: 1px solid var(--line); border-radius: 4px; color: var(--fg); background: var(--bg); }
+input.wi { width: 66px; padding: 3px 6px; font: inherit; text-align: right; border: 1px solid var(--line); border-radius: 4px; color: var(--fg); background: var(--bg); }
 input.wi.changed { border-color: var(--link); background: var(--hi); }
 input.wi:invalid { border-color: var(--bad); }
 select.pick.changed { border-color: var(--link); background: var(--hi); }
@@ -415,11 +415,15 @@ select.pick.changed { border-color: var(--link); background: var(--hi); }
 .wi-ihead .wi-rm { margin-left: auto; }
 input.wi-name { flex: 1 1 115px; min-width: 96px; max-width: 210px; padding: 3px 7px; font: inherit; font-size: 14.5px; border: 1px solid var(--line); border-radius: 4px; color: var(--fg); background: var(--bg); }
 .grouprow input.wi-name { font-weight: 700; flex-basis: 130px; max-width: 185px; }
-input.wi-outof { width: 76px; }
+input.wi-outof { width: 66px; }
 input.wi-wt { width: 54px; padding: 2px 5px; font-size: 13.5px; }
 input.wi-drop { width: 46px; padding: 2px 5px; font-size: 13.5px; }
 .wi-meta { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 400; color: var(--muted); white-space: nowrap; }
 .wi-bonus { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.wi-count { margin: 0 8px 0 0; vertical-align: -1px; cursor: pointer; }
+.grid tr.wi-ignored td { color: var(--muted); }
+.grid tr.wi-ignored td.num, .grid tr.wi-ignored td.num input { text-decoration: line-through; }
+.finalnote { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 18px; }
 .wi-rm { color: var(--muted); }
 .wi-rm:hover { color: var(--bad); background: var(--soft2); }
 .grid tr.wi-custom:not(.grouprow) { background: color-mix(in srgb, var(--hi) 30%, transparent); }
